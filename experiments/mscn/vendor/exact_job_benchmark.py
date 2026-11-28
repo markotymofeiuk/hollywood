@@ -23,6 +23,9 @@ DEFAULT_DUCKDB_BIN_CANDIDATES = (
     Path("/snap/bin/duckdb"),
 )
 DEFAULT_MINING_TIMEOUT_MS = 8000
+# Optional duckdb connection (--duckdb-agree): candidate states must give the
+# same COUNT(*) on DuckDB as on Postgres.
+DUCKDB_AGREE = None
 # Keep this as a grouped atom. SLOT_RE embeds it inside larger alternatives; if
 # the string/number alternation is not grouped, multi-line IN clauses can be
 # partially skipped and the adapter silently fails to search those literals.
@@ -1312,6 +1315,13 @@ def evaluate_state(
         else:
             actual = 0
         result = (actual, None)
+        if actual > 0 and DUCKDB_AGREE is not None:
+            # Types differ between the engines (e.g. movie_info_idx.info is
+            # DOUBLE in the DuckDB build, text in Postgres), so a literal can
+            # select different rows. Treat such states as failed.
+            duck = int(DUCKDB_AGREE.execute(normalize_sql_for_duckdb(strip_to_count(sql))).fetchone()[0])
+            if duck != actual:
+                result = (0, f"duckdb count {duck} != postgres count {actual}")
     except Exception as exc:
         result = (0, str(exc).splitlines()[0][:240])
     cache[state_key] = result
@@ -1359,6 +1369,7 @@ def beam_search_query(
     beam_width: int,
     accept_witness_hit: bool,
     skip_joint_witness: bool,
+    final_beam_out: list[BeamCandidate] | None = None,
 ) -> tuple[dict[int, tuple[str, ...]], int, list[str]]:
     evaluation_cache: dict[tuple[tuple[int, tuple[str, ...]], ...], tuple[int, str | None]] = {}
     relaxed_support_cache: dict[tuple[tuple[tuple[int, tuple[str, ...]], ...], int], tuple[int, str | None]] = {}
@@ -1561,6 +1572,10 @@ def beam_search_query(
                 )
         beam = sorted(dedupe(expanded), key=score, reverse=True)[:beam_width]
 
+    if final_beam_out is not None:
+        # The whole final beam, best first (beam[0] is the accepted state), for
+        # a later selection step that compares candidates across engines.
+        final_beam_out.extend(beam)
     best_candidate = beam[0]
     best_state = best_candidate.state
     best_error = best_candidate.error
@@ -1595,6 +1610,63 @@ def beam_search_query(
             best_actual = 0
 
     return best_state, best_actual, notes
+
+
+CANDIDATE_FIELDS = [
+    "query_id",
+    "rank",
+    "sql_path",
+    "exact_count",
+    "changed_slots",
+    "similarity",
+    "structure_guard_passed",
+    "error",
+]
+
+
+def emit_candidates(
+    *,
+    query_id: str,
+    original_sql: str,
+    slots: list[Slot],
+    beam: list[BeamCandidate],
+    runner: PostgresRunner,
+    out_dir: Path,
+) -> list[dict[str, Any]]:
+    """Write every nonempty final-beam state as SQL with its exact COUNT(*).
+
+    Rank 0 is the state the miner itself accepts. A later selection step can
+    pick among these with other engines' estimates in hand.
+    """
+    query_dir = out_dir / query_id
+    query_dir.mkdir(parents=True, exist_ok=True)
+    checksum = structure_fingerprint(original_sql)
+    rows: list[dict[str, Any]] = []
+    for rank, item in enumerate(beam):
+        if item.error is not None or item.actual <= 0:
+            continue
+        sql = render_sql(original_sql, slots, item.state)
+        path = query_dir / f"{rank:02d}.sql"
+        path.write_text(sql, encoding="utf-8")
+        error = None
+        try:
+            exact = runner.scalar_int(strip_to_count(sql) + ";")
+        except Exception as exc:
+            exact = None
+            error = str(exc).splitlines()[0][:240]
+        rows.append(
+            {
+                "query_id": query_id,
+                "rank": rank,
+                "sql_path": str(path),
+                "exact_count": exact,
+                "changed_slots": state_change_count(slots, item.state),
+                "similarity": round(state_similarity_score(slots, item.state), 6),
+                "structure_guard_passed": structure_fingerprint(sql) == checksum,
+                "error": error,
+            }
+        )
+    return rows
 
 
 def q_error(est: float, act: float) -> float:
@@ -1959,6 +2031,11 @@ def run_benchmark(args: argparse.Namespace) -> dict[str, Any]:
         persistent=bool(args.persistent_pg),
     )
     runner.analyze()
+    if args.duckdb_agree:
+        import duckdb
+
+        global DUCKDB_AGREE
+        DUCKDB_AGREE = duckdb.connect(str(Path(args.duckdb_agree).resolve()), read_only=True)
 
     duckdb_binary = ensure_duckdb_binary(Path(args.duckdb_bin).resolve() if args.duckdb_bin else None)
     duckdb_path = find_duckdb_path(dataset_dir, Path(args.duckdb_path).resolve() if args.duckdb_path else None)
@@ -1970,6 +2047,7 @@ def run_benchmark(args: argparse.Namespace) -> dict[str, Any]:
     manifest_queries: list[dict[str, Any]] = []
     pg_rows: list[dict[str, Any]] = []
     duck_rows: list[dict[str, Any]] = []
+    candidate_rows: list[dict[str, Any]] = []
 
     for index, original_path in enumerate(copied_queries, start=1):
         query_id = original_path.stem
@@ -1982,6 +2060,7 @@ def run_benchmark(args: argparse.Namespace) -> dict[str, Any]:
             original_sql=original_sql,
             original_slots=slots,
         )
+        final_beam: list[BeamCandidate] | None = [] if args.emit_candidates else None
         final_state, actual_count, notes = beam_search_query(
             query_id=query_id,
             original_sql=original_sql,
@@ -1992,7 +2071,19 @@ def run_benchmark(args: argparse.Namespace) -> dict[str, Any]:
             beam_width=int(args.beam_width),
             accept_witness_hit=bool(args.accept_witness_hit),
             skip_joint_witness=bool(args.skip_joint_witness),
+            final_beam_out=final_beam,
         )
+        if final_beam:
+            candidate_rows.extend(
+                emit_candidates(
+                    query_id=query_id,
+                    original_sql=original_sql,
+                    slots=slots,
+                    beam=final_beam,
+                    runner=runner,
+                    out_dir=out_dir / "candidates" / dataset_id,
+                )
+            )
         adapted_sql = render_sql(original_sql, slots, final_state)
         structure_checksum = structure_fingerprint(original_sql)
         structure_guard_passed = structure_fingerprint(adapted_sql) == structure_checksum
@@ -2108,6 +2199,8 @@ def run_benchmark(args: argparse.Namespace) -> dict[str, Any]:
                 "error": duckdb_error,
             }
         )
+        if args.emit_candidates:
+            write_csv(out_dir / "candidates" / dataset_id / "candidates.csv", candidate_rows, CANDIDATE_FIELDS)
         emit_run_outputs(
             run_out_dir=run_out_dir,
             dataset_id=dataset_id,
@@ -2197,6 +2290,17 @@ def build_parser() -> argparse.ArgumentParser:
         "--skip-joint-witness",
         action="store_true",
         help="Skip the broad relaxed joined-row witness miner and rely on mined slot candidates/seed states.",
+    )
+    parser.add_argument(
+        "--duckdb-agree",
+        default=None,
+        help="DuckDB database file; candidate literal states whose COUNT(*) differs between DuckDB and Postgres are rejected.",
+    )
+    parser.add_argument(
+        "--emit-candidates",
+        action="store_true",
+        help="Also write every nonempty final-beam state per query (candidates/<dataset>/<query>/<rank>.sql "
+        "and candidates.csv with exact counts) for a later cross-engine selection step.",
     )
     parser.add_argument(
         "--fail-on-adapted-duplicates",
