@@ -2,6 +2,7 @@ from __future__ import annotations
 
 import json
 import os
+import shutil
 from array import array
 from collections import defaultdict
 from dataclasses import dataclass, field
@@ -181,10 +182,66 @@ def pack_edge_key(src_id: int, dst_id: int, edge_type: str) -> int:
     return (int(src) << 32) | int(dst)
 
 
+def pack_edge_keys(src: np.ndarray, dst: np.ndarray, edge_type: str) -> np.ndarray:
+    """pack_edge_key over arrays of uint32 ids (same keys, as uint64)."""
+    a = np.asarray(src, dtype=np.uint64)
+    b = np.asarray(dst, dtype=np.uint64)
+    if edge_type in UNDIRECTED_TYPES:
+        a, b = np.minimum(a, b), np.maximum(a, b)
+    return (a << np.uint64(32)) | b
+
+
 def _active_in_year(valid_from: int, valid_to: int, year: int | None) -> bool:
     if year is None:
         return True
     return int(valid_from) <= int(year) <= int(valid_to)
+
+
+_COLD_COLUMN_ORDER = ("keys", "edge_type", "src", "dst", "weight", "valid_from", "valid_to", "row_id", "sign")
+
+
+class _SpillColumn:
+    """Append-only column file standing in for an array.array (frombytes, len, typecode)."""
+
+    def __init__(self, path: Path, typecode: str) -> None:
+        self.path = Path(path)
+        self.typecode = typecode
+        self.itemsize = array(typecode).itemsize
+        self.count = 0
+        self._handle = open(self.path, "wb")
+
+    def frombytes(self, data: bytes) -> None:
+        self._handle.write(data)
+        self.count += len(data) // self.itemsize
+
+    def __len__(self) -> int:
+        return self.count
+
+    def close(self) -> None:
+        if not self._handle.closed:
+            self._handle.close()
+
+    def view(self) -> np.ndarray:
+        self.close()
+        dtype = np.dtype(self.typecode)
+        if self.count == 0:
+            return np.zeros(0, dtype=dtype)
+        return np.memmap(self.path, dtype=dtype, mode="r", shape=(self.count,))
+
+
+def _save_spilled_cold(cold_root: Path, prefix: str, cols: dict[str, "_SpillColumn"]) -> None:
+    """Same files as the in-memory path: rows sorted by key (stable), one column at a time."""
+    keys = cols["keys"].view()
+    order = np.argsort(keys, kind="mergesort") if len(keys) > 0 else None
+    del keys
+    for name in _COLD_COLUMN_ORDER:
+        column = cols[name].view()
+        out = np.ascontiguousarray(column[order]) if order is not None else np.array(column)
+        del column
+        np.save(cold_root / f"{prefix}_{name}.npy", out, allow_pickle=False)
+        del out
+        cols[name].path.unlink(missing_ok=True)  # free the spill copy before the next column
+    del order
 
 
 def _history_writer(path: Path, schema: pa.Schema) -> ipc.RecordBatchFileWriter:
@@ -1301,6 +1358,12 @@ class GraphRuntime:
                 "row_id": array("q"),
             }
 
+        # DATA_SYS_GRAPH_COLD_SPILL=1: cold (company) columns go to raw files under
+        # runtime/cold/_spill as they arrive instead of in-memory arrays, and are
+        # sorted one column at a time at the end (same .npy files; SF10 has ~1.2B
+        # company-person rows, ~45 GB of columns that were held and then copied).
+        cold_spill = str(os.getenv("DATA_SYS_GRAPH_COLD_SPILL", "") or "").strip().lower() in {"1", "true", "yes", "on"}
+        spill_dir = runtime_dir / "cold" / "_spill"
         cp_cols = {
             "keys": array("Q"),
             "edge_type": array("B"),
@@ -1323,6 +1386,11 @@ class GraphRuntime:
             "row_id": array("q"),
             "sign": array("b"),
         }
+
+        if cold_spill:
+            spill_dir.mkdir(parents=True, exist_ok=True)
+            cp_cols = {name: _SpillColumn(spill_dir / f"cp_{name}.bin", col.typecode) for name, col in cp_cols.items()}
+            cc_cols = {name: _SpillColumn(spill_dir / f"cc_{name}.bin", col.typecode) for name, col in cc_cols.items()}
 
         history_path = history_dir / "edges_initial.arrow"
         writer = _history_writer(history_path, HISTORY_SCHEMA)
@@ -1455,7 +1523,7 @@ class GraphRuntime:
                 continue
 
             target = cp_cols if edge_type in COLD_CP_TYPES else cc_cols
-            keys = np.array([pack_edge_key(int(a), int(b), edge_type) for a, b in zip(src, dst)], dtype=np.uint64)
+            keys = pack_edge_keys(src, dst, edge_type)
             codes = np.full(count, TYPE_NAME_TO_CODE[edge_type], dtype=np.uint8)
             sign_arr = np.full(count, -1 if sign == "-" else 1, dtype=np.int8)
             _append_numeric(target["keys"], keys, np.uint64)
@@ -1480,7 +1548,7 @@ class GraphRuntime:
             valid_from = np.frombuffer(cols["valid_from"], dtype=np.int32).copy()
             valid_to = np.frombuffer(cols["valid_to"], dtype=np.int32).copy()
             row_ids = np.frombuffer(cols["row_id"], dtype=np.int64).copy()
-            keys = np.array([pack_edge_key(int(a), int(b), edge_type) for a, b in zip(src, dst)], dtype=np.uint64)
+            keys = pack_edge_keys(src, dst, edge_type)
             order = np.argsort(keys, kind="mergesort")
             src = src[order]
             dst = dst[order]
@@ -1516,7 +1584,11 @@ class GraphRuntime:
 
         cold_root = runtime_dir / "cold"
         cold_root.mkdir(parents=True, exist_ok=True)
+        cold_counts = {"cp": int(len(cp_cols["keys"])), "cc": int(len(cc_cols["keys"]))}
         for prefix, cols in (("cp", cp_cols), ("cc", cc_cols)):
+            if cold_spill:
+                _save_spilled_cold(cold_root, prefix, cols)
+                continue
             keys = np.frombuffer(cols["keys"], dtype=np.uint64).copy()
             edge_type = np.frombuffer(cols["edge_type"], dtype=np.uint8).copy()
             src = np.frombuffer(cols["src"], dtype=np.uint32).copy()
@@ -1554,10 +1626,12 @@ class GraphRuntime:
             "next_row_id": int(history_rows + 1),
             "history_path": "graph/history/edges_initial.arrow",
             "hot_types": hot_manifest,
-            "cold_cp_count": int(len(cp_cols["keys"])),
-            "cold_cc_count": int(len(cc_cols["keys"])),
+            "cold_cp_count": cold_counts["cp"],
+            "cold_cc_count": cold_counts["cc"],
         }
         (graph_dir / "runtime_manifest.json").write_text(json.dumps(manifest, indent=2), encoding="utf-8")
+        if cold_spill:
+            shutil.rmtree(spill_dir, ignore_errors=True)
 
     def _load_runtime_arrays(self) -> None:
         hot_root = self.runtime_dir / "hot"
