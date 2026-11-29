@@ -26,6 +26,15 @@ DEFAULT_MINING_TIMEOUT_MS = 8000
 # Optional duckdb connection (--duckdb-agree): candidate states must give the
 # same COUNT(*) on DuckDB as on Postgres.
 DUCKDB_AGREE = None
+# --count-engine duckdb: exact COUNT(*)s come from the DuckDB file (same number;
+# 202 mined queries and 5,713 candidates checked at 200K), each checked against
+# Postgres when Postgres finishes within PG_AGREE_TIMEOUT_MS (a mismatch fails
+# the candidate as before). Postgres still runs the EXISTS probes and estimates.
+# Some JOB-Complex counts take Postgres many hours (one ran 17.6 h at 200K).
+COUNT_ENGINE = "postgres"
+PG_AGREE_TIMEOUT_MS = 60_000
+DUCKDB_COUNT_TIMEOUT_SEC = 900
+COUNT_STATS: dict[str, int] = {"pg_agree_ok": 0, "pg_agree_timeout": 0}
 # Keep this as a grouped atom. SLOT_RE embeds it inside larger alternatives; if
 # the string/number alternation is not grouped, multi-line IN clauses can be
 # partially skipped and the adapter silently fails to search those literals.
@@ -602,6 +611,52 @@ def safe_json_sql(value: str) -> str:
 def with_statement_timeout(sql: str, timeout_ms: int = DEFAULT_MINING_TIMEOUT_MS) -> str:
     timeout = max(1, int(timeout_ms))
     return f"SET statement_timeout TO {timeout};\n{sql.strip().rstrip(';')};\nSET statement_timeout TO 0;"
+
+
+def _is_statement_timeout(exc: Exception) -> bool:
+    return "statement timeout" in str(exc).lower()
+
+
+def _reset_statement_timeout(runner: "PostgresRunner") -> None:
+    # A timed-out multi-statement call never reaches its trailing reset.
+    try:
+        runner.exec("SET statement_timeout TO 0;")
+    except Exception:
+        pass
+
+
+def duckdb_exact_count(sql: str) -> int:
+    if DUCKDB_AGREE is None:
+        raise RuntimeError("--count-engine duckdb needs --duckdb-agree <file>")
+    import threading
+
+    timer = threading.Timer(DUCKDB_COUNT_TIMEOUT_SEC, DUCKDB_AGREE.interrupt)
+    timer.start()
+    try:
+        return int(DUCKDB_AGREE.execute(normalize_sql_for_duckdb(strip_to_count(sql))).fetchone()[0])
+    except Exception as exc:
+        raise RuntimeError(f"duckdb count failed: {str(exc).splitlines()[0][:200]}") from exc
+    finally:
+        timer.cancel()
+
+
+def exact_count(runner: "PostgresRunner", sql: str) -> int:
+    """Exact COUNT(*) of sql (see COUNT_ENGINE)."""
+    if COUNT_ENGINE != "duckdb":
+        return runner.scalar_int(strip_to_count(sql) + ";")
+    duck = duckdb_exact_count(sql)
+    try:
+        pg = runner.scalar_int(with_statement_timeout(strip_to_count(sql), PG_AGREE_TIMEOUT_MS))
+    except Exception as exc:
+        if not _is_statement_timeout(exc):
+            raise
+        _reset_statement_timeout(runner)
+        COUNT_STATS["pg_agree_timeout"] += 1
+        return duck
+    if pg != duck:
+        raise RuntimeError(f"duckdb count {duck} != postgres count {pg}")
+    COUNT_STATS["pg_agree_ok"] += 1
+    return duck
 
 
 def mine_values_for_slot(
@@ -1311,11 +1366,11 @@ def evaluate_state(
     try:
         has_rows = runner.scalar_int(with_statement_timeout(strip_to_exists(sql)))
         if has_rows:
-            actual = runner.scalar_int(strip_to_count(sql) + ";")
+            actual = exact_count(runner, sql)
         else:
             actual = 0
         result = (actual, None)
-        if actual > 0 and DUCKDB_AGREE is not None:
+        if actual > 0 and DUCKDB_AGREE is not None and COUNT_ENGINE != "duckdb":
             # Types differ between the engines (e.g. movie_info_idx.info is
             # DOUBLE in the DuckDB build, text in Postgres), so a literal can
             # select different rows. Treat such states as failed.
@@ -1614,7 +1669,7 @@ def beam_search_query(
         try:
             # Search only needs existence, but benchmark output needs the exact
             # cardinality. Count once for the accepted exact-structure query.
-            best_actual = runner.scalar_int(strip_to_count(best_sql) + ";")
+            best_actual = exact_count(runner, best_sql)
         except Exception as exc:
             best_error = str(exc).splitlines()[0][:240]
             notes.append(f"{query_id}: accepted candidate failed final count: {best_error}")
@@ -1661,7 +1716,7 @@ def emit_candidates(
         path.write_text(sql, encoding="utf-8")
         error = None
         try:
-            exact = runner.scalar_int(strip_to_count(sql) + ";")
+            exact = exact_count(runner, sql)
         except Exception as exc:
             exact = None
             error = str(exc).splitlines()[0][:240]
@@ -1688,7 +1743,21 @@ def q_error(est: float, act: float) -> float:
 
 def explain_postgres_query(*, runner: PostgresRunner, query_sql: str) -> QueryPlanStats:
     explain_sql = f"EXPLAIN (ANALYZE, FORMAT JSON) {strip_to_count(query_sql)};"
-    payload = runner.json_scalar(explain_sql)
+    analyzed = True
+    if COUNT_ENGINE == "duckdb":
+        # EXPLAIN ANALYZE executes the query; past the agree timeout, take the
+        # plain estimate and the exact count (the sub-aggregate node's actual
+        # rows equal COUNT(*) for these plans: 5,713/5,713 candidates at 200K).
+        try:
+            payload = runner.json_scalar(with_statement_timeout(explain_sql, PG_AGREE_TIMEOUT_MS))
+        except Exception as exc:
+            if not _is_statement_timeout(exc):
+                raise
+            _reset_statement_timeout(runner)
+            payload = runner.json_scalar(f"EXPLAIN (FORMAT JSON) {strip_to_count(query_sql)};")
+            analyzed = False
+    else:
+        payload = runner.json_scalar(explain_sql)
     if not isinstance(payload, list) or not payload:
         raise RuntimeError("Unexpected EXPLAIN payload")
     root = payload[0]["Plan"]
@@ -1704,14 +1773,13 @@ def explain_postgres_query(*, runner: PostgresRunner, query_sql: str) -> QueryPl
 
     est = float(node.get("Plan Rows", 1))
     loops = max(int(node.get("Actual Loops", 1)), 1)
-    act = float(node.get("Actual Rows", 0)) * loops
+    actual_count = exact_count(runner, query_sql)
+    act = float(node.get("Actual Rows", 0)) * loops if analyzed else float(actual_count)
     bias = "OVER" if est > act else ("UNDER" if est < act else "EXACT")
     if act == 0 and est == 0:
         bias = "EXACT"
     elif act == 0 and est > 0:
         bias = "OVER"
-
-    actual_count = runner.scalar_int(strip_to_count(query_sql) + ";")
     return QueryPlanStats(
         actual_count=actual_count,
         sub_agg_estimate=est,
@@ -2047,6 +2115,12 @@ def run_benchmark(args: argparse.Namespace) -> dict[str, Any]:
 
         global DUCKDB_AGREE
         DUCKDB_AGREE = duckdb.connect(str(Path(args.duckdb_agree).resolve()), read_only=True)
+    global COUNT_ENGINE, PG_AGREE_TIMEOUT_MS, DUCKDB_COUNT_TIMEOUT_SEC
+    COUNT_ENGINE = str(args.count_engine)
+    PG_AGREE_TIMEOUT_MS = int(args.pg_agree_timeout_ms)
+    DUCKDB_COUNT_TIMEOUT_SEC = int(args.duckdb_count_timeout_sec)
+    if COUNT_ENGINE == "duckdb" and DUCKDB_AGREE is None:
+        raise SystemExit("--count-engine duckdb needs --duckdb-agree <DuckDB file>")
 
     duckdb_binary = ensure_duckdb_binary(Path(args.duckdb_bin).resolve() if args.duckdb_bin else None)
     duckdb_path = find_duckdb_path(dataset_dir, Path(args.duckdb_path).resolve() if args.duckdb_path else None)
@@ -2309,6 +2383,15 @@ def build_parser() -> argparse.ArgumentParser:
         help="DuckDB database file; candidate literal states whose COUNT(*) differs between DuckDB and Postgres are rejected.",
     )
     parser.add_argument(
+        "--count-engine",
+        choices=["postgres", "duckdb"],
+        default="postgres",
+        help="Engine for exact COUNT(*)s. duckdb (needs --duckdb-agree) counts in DuckDB and checks each count "
+        "against Postgres when Postgres finishes within --pg-agree-timeout-ms.",
+    )
+    parser.add_argument("--pg-agree-timeout-ms", type=int, default=60_000)
+    parser.add_argument("--duckdb-count-timeout-sec", type=int, default=900)
+    parser.add_argument(
         "--emit-candidates",
         action="store_true",
         help="Also write every nonempty final-beam state per query (candidates/<dataset>/<query>/<rank>.sql "
@@ -2344,6 +2427,8 @@ def main() -> None:
                 "duckdb_non_zero": summary["duckdb_non_zero"],
                 "duckdb_zero": summary["duckdb_zero"],
                 "duckdb_errors": summary["duckdb_errors"],
+                "count_engine": COUNT_ENGINE,
+                "count_checks": dict(COUNT_STATS),
             },
             indent=2,
         )

@@ -37,6 +37,7 @@ import csv
 import json
 import math
 import subprocess
+import threading
 import sys
 from pathlib import Path
 from typing import Any
@@ -55,11 +56,12 @@ DUCKDB_WRAPPERS = {
 }
 
 
-def pg_explain(container: str, db: str, user: str, sql: str, timeout_sec: int) -> tuple[float, float]:
+def pg_explain(container: str, db: str, user: str, sql: str, timeout_sec: int, *, analyze: bool = True) -> tuple[float | None, float]:
+    """(actual, estimate) at the target node; actual is None with analyze=False (plain EXPLAIN)."""
     count_sql = strip_to_count(sql)
     script = (
         f"SET statement_timeout = '{timeout_sec * 1000}ms'; SET max_parallel_workers_per_gather = 0; "
-        f"EXPLAIN (ANALYZE, VERBOSE, FORMAT JSON) {count_sql};"
+        f"EXPLAIN ({'ANALYZE, ' if analyze else ''}VERBOSE, FORMAT JSON) {count_sql};"
     )
     proc = subprocess.run(
         ["docker", "exec", "-i", container, "psql", "-X", "-v", "ON_ERROR_STOP=1", "-P", "pager=off", "-tAq",
@@ -70,6 +72,8 @@ def pg_explain(container: str, db: str, user: str, sql: str, timeout_sec: int) -
         raise RuntimeError((proc.stderr or proc.stdout).strip()[:300])
     plan = extract_json(proc.stdout)[0]["Plan"]
     target = choose_target_node(plan)
+    if not analyze:
+        return None, float(target.get("Plan Rows") or 0.0)
     actual = float(target.get("Actual Rows") or 0.0) * float(target.get("Actual Loops") or 1.0)
     return actual, float(target.get("Plan Rows") or 0.0)
 
@@ -84,13 +88,18 @@ def duckdb_target(node: dict[str, Any]) -> dict[str, Any]:
     return node
 
 
-def duckdb_explain(con: duckdb.DuckDBPyConnection, sql: str) -> tuple[float, float]:
+def duckdb_explain(con: duckdb.DuckDBPyConnection, sql: str, timeout_sec: int = 900) -> tuple[float, float]:
     count_sql = _normalize_sql_for_duckdb(strip_to_count(sql))
     plan = json.loads(con.execute("EXPLAIN (FORMAT JSON) " + count_sql).fetchall()[0][1])
     target = duckdb_target(plan[0] if isinstance(plan, list) else plan)
     raw = (target.get("extra_info") or {}).get("Estimated Cardinality")
     estimate = float(str(raw).replace("~", "")) if raw not in (None, "") else 0.0
-    actual = float(con.execute(count_sql).fetchone()[0])
+    timer = threading.Timer(timeout_sec, con.interrupt)
+    timer.start()
+    try:
+        actual = float(con.execute(count_sql).fetchone()[0])
+    finally:
+        timer.cancel()
     return actual, estimate
 
 
@@ -137,6 +146,12 @@ def main() -> None:
     ap.add_argument("--pg-container", default="pg_bench")
     ap.add_argument("--pg-user", default="postgres")
     ap.add_argument("--timeout-sec", type=int, default=600)
+    ap.add_argument(
+        "--pg-timeout-fallback", action="store_true",
+        help="When Postgres EXPLAIN ANALYZE times out, use its plain EXPLAIN estimate and the exact DuckDB count as "
+        "the actual (they agree wherever both finish) instead of dropping the candidate; marked pg_actual_source=duckdb.",
+    )
+    ap.add_argument("--duckdb-timeout-sec", type=int, default=900)
     ap.add_argument("--out-dir", required=True)
     ap.add_argument("--rule", choices=["rank-sum", "min", "sum"], default="rank-sum")
     ap.add_argument("--reselect", default=None, help="Earlier *_selection_audit.csv: choose again without measuring.")
@@ -161,8 +176,18 @@ def main() -> None:
         sql = Path(row["sql_path"]).read_text(encoding="utf-8")
         rec: dict[str, Any] = {**row, "status": "ok"}
         try:
-            pg_act, pg_est = pg_explain(args.pg_container, args.pg_db, args.pg_user, sql, args.timeout_sec)
-            dk_act, dk_est = duckdb_explain(con, sql)
+            rec["pg_actual_source"] = "postgres"
+            try:
+                pg_act, pg_est = pg_explain(args.pg_container, args.pg_db, args.pg_user, sql, args.timeout_sec)
+            except RuntimeError as exc:
+                if not (args.pg_timeout_fallback and "statement timeout" in str(exc).lower()):
+                    raise
+                _, pg_est = pg_explain(args.pg_container, args.pg_db, args.pg_user, sql, args.timeout_sec, analyze=False)
+                pg_act = None
+                rec["pg_actual_source"] = "duckdb"
+            dk_act, dk_est = duckdb_explain(con, sql, args.duckdb_timeout_sec)
+            if pg_act is None:
+                pg_act = dk_act
             rec.update(pg_actual=pg_act, pg_estimate=pg_est, duckdb_actual=dk_act, duckdb_estimate=dk_est,
                        pg_qerror=q_error(pg_act, max(pg_est, 1.0)), duckdb_qerror=q_error(dk_act, max(dk_est, 1.0)))
             if pg_act <= 0:
@@ -190,7 +215,7 @@ def main() -> None:
             Path(best["sql_path"]).read_text(encoding="utf-8"), encoding="utf-8"
         )
 
-    fields = ["query_id", "rank", "chosen", "status", "exact_count", "pg_actual", "pg_estimate", "pg_qerror",
+    fields = ["query_id", "rank", "chosen", "status", "exact_count", "pg_actual_source", "pg_actual", "pg_estimate", "pg_qerror",
               "duckdb_actual", "duckdb_estimate", "duckdb_qerror", "score", "similarity", "changed_slots",
               "sql_path", "error"]
     with open(out_dir / f"{args.workload}_selection_audit.csv", "w", newline="", encoding="utf-8") as handle:
