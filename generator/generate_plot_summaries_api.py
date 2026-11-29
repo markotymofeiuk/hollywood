@@ -167,6 +167,32 @@ def _split_sentences(text: str) -> list[str]:
     return [part.strip() for part in parts if part.strip()]
 
 
+# A period after an initial or a name suffix ("Jordan T. Lewis", "Andrew F. Smith
+# Sr.") is usually not a sentence end. Cast names with several initials made a
+# two-sentence summary count as six, so it was rejected however often it was
+# rewritten.
+_NAME_PERIOD_RE = re.compile(r"(?:\b[A-Z]|\b(?:Jr|Sr|Dr|Mr|Mrs|Ms|St|Mt|Lt|Capt|Gen|Col|Sgt|Prof|vs))\.$")
+
+
+def _split_sentences_name_aware(text: str) -> list[str]:
+    merged: list[str] = []
+    for part in _split_sentences(text):
+        if merged and _NAME_PERIOD_RE.search(merged[-1]):
+            merged[-1] = f"{merged[-1]} {part}"
+        else:
+            merged.append(part)
+    return merged
+
+
+def _sentence_count_ok(text: str) -> bool:
+    # Either count may be right ("World War I." does end a sentence), so a
+    # summary passes when one of them is in range; everything the plain count
+    # accepted is still accepted.
+    if 2 <= len(_split_sentences(text)) <= 4:
+        return True
+    return 2 <= len(_split_sentences_name_aware(text)) <= 4
+
+
 _GENERIC_STORY_FRAGMENTS_BY_GENRE = {
     "Action": (
         "mercenary",
@@ -233,8 +259,7 @@ def _looks_like_placeholder_summary(summary: str, genre: str | None = None) -> b
     low = text.lower()
     if not text:
         return True
-    sentence_count = len(_split_sentences(text))
-    if sentence_count < 2 or sentence_count > 4:
+    if not _sentence_count_ok(text):
         return True
     if _word_count(text) < 28 or _word_count(text) > 110:
         return True
