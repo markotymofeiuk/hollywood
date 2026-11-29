@@ -152,6 +152,8 @@ def main() -> None:
         "the actual (they agree wherever both finish) instead of dropping the candidate; marked pg_actual_source=duckdb.",
     )
     ap.add_argument("--duckdb-timeout-sec", type=int, default=900)
+    ap.add_argument("--duckdb-threads", type=int, default=0, help="0 = DuckDB default (all cores).")
+    ap.add_argument("--duckdb-memory-limit", default="", help="e.g. 2GB; empty = DuckDB default.")
     ap.add_argument("--out-dir", required=True)
     ap.add_argument("--rule", choices=["rank-sum", "min", "sum"], default="rank-sum")
     ap.add_argument("--reselect", default=None, help="Earlier *_selection_audit.csv: choose again without measuring.")
@@ -170,6 +172,10 @@ def main() -> None:
     else:
         rows = list(csv.DictReader(open(args.candidates, encoding="utf-8")))
     con = duckdb.connect(args.duckdb, read_only=True) if rows else None
+    if con is not None and args.duckdb_threads > 0:
+        con.execute(f"SET threads TO {args.duckdb_threads}")
+    if con is not None and args.duckdb_memory_limit:
+        con.execute(f"SET memory_limit = '{args.duckdb_memory_limit}'")
     for row in rows:
         if row.get("error") or row.get("structure_guard_passed") != "True":
             continue

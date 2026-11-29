@@ -2115,6 +2115,12 @@ def run_benchmark(args: argparse.Namespace) -> dict[str, Any]:
 
         global DUCKDB_AGREE
         DUCKDB_AGREE = duckdb.connect(str(Path(args.duckdb_agree).resolve()), read_only=True)
+        # Many miners run side by side; by default each DuckDB connection takes every
+        # core and up to 80% of RAM. Counts do not depend on these settings.
+        if int(args.duckdb_threads) > 0:
+            DUCKDB_AGREE.execute(f"SET threads TO {int(args.duckdb_threads)}")
+        if args.duckdb_memory_limit:
+            DUCKDB_AGREE.execute(f"SET memory_limit = '{args.duckdb_memory_limit}'")
     global COUNT_ENGINE, PG_AGREE_TIMEOUT_MS, DUCKDB_COUNT_TIMEOUT_SEC
     COUNT_ENGINE = str(args.count_engine)
     PG_AGREE_TIMEOUT_MS = int(args.pg_agree_timeout_ms)
@@ -2391,6 +2397,8 @@ def build_parser() -> argparse.ArgumentParser:
     )
     parser.add_argument("--pg-agree-timeout-ms", type=int, default=60_000)
     parser.add_argument("--duckdb-count-timeout-sec", type=int, default=900)
+    parser.add_argument("--duckdb-threads", type=int, default=0, help="Threads for the --duckdb-agree connection (0 = DuckDB default).")
+    parser.add_argument("--duckdb-memory-limit", default="", help="memory_limit for the --duckdb-agree connection, e.g. 2GB.")
     parser.add_argument(
         "--emit-candidates",
         action="store_true",
