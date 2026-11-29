@@ -72,7 +72,7 @@ from utils import (
     normalize_weights,
     project_genres_to_company_basis,
 )
-from step100_parallel import shard_filter, shard_index_mask
+from step100_parallel import shard_bank_subset, shard_filter
 from policy_runtime import (
     append_jsonl,
     bucket_for_year,
@@ -3738,9 +3738,7 @@ def _pick_character_name(genre: str, archetype: str, slot: int, world: WorldStat
     def _select_from_indices(indices: np.ndarray, *, prefer_clean: bool) -> str | None:
         if indices.size == 0:
             return None
-        shard_keep = shard_index_mask(indices, 104729)
-        if shard_keep is not None and bool(shard_keep.any()):
-            indices = indices[shard_keep]
+        indices = shard_bank_subset(indices, 104729)
         name_source = name_cache["clean_names"] if prefer_clean else name_cache["raw_names"]
         clean_source = name_cache["clean_names"]
 
@@ -5370,9 +5368,7 @@ def pick_title(world: WorldState, concept: dict) -> tuple[str, str, bool]:
     if world.title_bank is not None and len(world.title_bank) > 0:
         tb = world.title_bank
         candidate_idx = _title_bank_candidate_indices(world, genre)
-        shard_keep = shard_index_mask(candidate_idx, 7919)
-        if shard_keep is not None and bool(shard_keep.any()):
-            candidate_idx = candidate_idx[shard_keep]
+        candidate_idx = shard_bank_subset(candidate_idx, 7919)
         if candidate_idx.size > 0:
             title_ok_all = tb["_title_ok_static"].to_numpy(dtype=bool) if "_title_ok_static" in tb.columns else None
             if title_ok_all is not None:

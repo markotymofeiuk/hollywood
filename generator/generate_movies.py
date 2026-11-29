@@ -2103,14 +2103,35 @@ def assemble_movies(world: WorldState, n_movies: int = 5000,
         recorder = child_setup(world, shard=shard, shards=shards, year=year, reseed=reseed, resume_manager=resume_manager)
         year_buffers = {name: [] for name in PER_MOVIE_TABLES}
         spool_buffered_rows = 0
+        # Each shard gets an equal share of the remaining LLM rerank budgets
+        # (with the full remainder each, k shards could spend k times it).
+        for budget_name in ("keyword_rerank_budget_remaining", "rerank_budget_remaining"):
+            total = int(getattr(world, budget_name, 0) or 0)
+            if shards > 1 and total > 0:
+                setattr(world, budget_name, total // shards + (1 if shard < total % shards else 0))
+        capture_started = time.perf_counter()
         capture = StateCapture(world, strict=parallel_strict)
+        capture_sec = time.perf_counter() - capture_started
         n_links = len(previous_movies_for_links)
         n_bucket = len(year_bucket)
         demand_before = dict(demand_pool)
         evo_before = dict(evo_stats)
+        # DATA_SYS_STEP100_PROFILE_SHARDS=<dir>: cProfile each shard's movies.
+        profile_dir = str(os.getenv("DATA_SYS_STEP100_PROFILE_SHARDS", "") or "").strip()
+        profiler = None
+        if profile_dir:
+            import cProfile
+
+            profiler = cProfile.Profile()
+            profiler.enable()
         started = time.perf_counter()
         for record in part:
             _assemble_record(record)
+        movies_sec = time.perf_counter() - started
+        if profiler is not None:
+            profiler.disable()
+            os.makedirs(profile_dir, exist_ok=True)
+            profiler.dump_stats(os.path.join(profile_dir, f"year{int(year)}_shard{int(shard):02d}.prof"))
         rows = None
         if spool_rows_limit > 0:
             if any(year_buffers.values()):
@@ -2127,8 +2148,11 @@ def assemble_movies(world: WorldState, n_movies: int = 5000,
             for key, value in evo_stats.items()
             if isinstance(value, (int, float)) and value != evo_before.get(key, 0)
         }
+        delta_started = time.perf_counter()
+        delta = capture.delta(world, include_new_caches=not reseed)
+        delta_sec = time.perf_counter() - delta_started
         return {
-            "delta": capture.delta(world, include_new_caches=not reseed),
+            "delta": delta,
             "graph_calls": recorder.calls,
             "rows": rows,
             "links": previous_movies_for_links[n_links:],
@@ -2138,7 +2162,9 @@ def assemble_movies(world: WorldState, n_movies: int = 5000,
             "jsonl_parts": finish_jsonl_parts(),
             "rng": None if reseed else (world.rng.get_state(), world.py_rng.getstate()),
             "movies": len(part),
-            "seconds": round(time.perf_counter() - started, 2),
+            "seconds": round(movies_sec, 2),
+            "capture_sec": round(capture_sec, 2),
+            "delta_sec": round(delta_sec, 2),
         }
 
     def _merge_shard(result: dict[str, Any], *, first: bool) -> None:
@@ -2216,10 +2242,13 @@ def assemble_movies(world: WorldState, n_movies: int = 5000,
         invalidate_after_merge(world, year)
         merge_sec = time.perf_counter() - started
         slowest = max(float(result["seconds"]) for result in results)
+        capture_max = max(float(result.get("capture_sec", 0.0)) for result in results)
+        delta_max = max(float(result.get("delta_sec", 0.0)) for result in results)
         print(
             f"  [Parallel] Year {year}: head {len(head)} movies {head_sec:.1f}s; "
             f"{sum(len(part) for part in parts)} movies in {len(parts)} shards {shards_sec:.1f}s "
-            f"(slowest shard {slowest:.1f}s); merge {merge_sec:.1f}s",
+            f"(slowest shard {slowest:.1f}s movies, capture {capture_max:.1f}s, delta {delta_max:.1f}s); "
+            f"merge {merge_sec:.1f}s",
             flush=True,
         )
 

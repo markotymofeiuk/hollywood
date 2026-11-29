@@ -808,3 +808,29 @@ def share_year_usage(world: Any, year: int) -> list[str]:
 def shared_float_array(values: Sequence[float]) -> np.ndarray:
     """A float64 array in anonymous shared memory (visible to forked shards)."""
     return _shared_copy(np.asarray(list(values), dtype=float))
+
+
+_BANK_SUBSET_CACHE: dict[tuple[int, int, int], tuple[Any, np.ndarray]] = {}
+
+
+def shard_bank_subset(indices: Any, salt: int) -> Any:
+    """Shard mode: this shard's rows of a title/character-name bank pool
+    (index + salt) % k == shard, so shards never pick the same unique name.
+    The subset of each pool array is computed once (pools are memoised
+    arrays; one character pick per cast slot would otherwise rescan ~1.8M
+    rows). Outside a shard the input is returned unchanged."""
+    if BANK_SHARD is None:
+        return indices
+    shard, shards = BANK_SHARD
+    key = (id(indices), int(getattr(indices, "size", len(indices))), int(salt))
+    hit = _BANK_SUBSET_CACHE.get(key)
+    if hit is not None and hit[0] is indices:
+        return hit[1]
+    arr = np.asarray(indices)
+    subset = arr[(arr.astype(np.int64) + int(salt)) % int(shards) == int(shard)]
+    if subset.size == 0:
+        subset = arr
+    if len(_BANK_SUBSET_CACHE) > 4096:
+        _BANK_SUBSET_CACHE.clear()
+    _BANK_SUBSET_CACHE[key] = (indices, subset)  # keeps the source alive, so its id stays unique
+    return subset
