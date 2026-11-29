@@ -2,6 +2,7 @@ from __future__ import annotations
 
 import json
 import re
+import shutil
 import threading
 from collections import Counter, defaultdict
 from pathlib import Path
@@ -412,6 +413,10 @@ def write_json(path: str | Path, payload: Any) -> None:
 
 _JSONL_HANDLES: dict[str, Any] = {}
 _JSONL_LOCK = threading.Lock()
+# Parallel step 100: a forked shard writes to "<path><suffix>" part files that
+# the parent appends to the main file in shard order (see step100_parallel).
+_JSONL_PART_SUFFIX = ""
+_JSONL_PARTS: dict[str, str] = {}
 
 
 def append_jsonl(path: str | Path, row: Mapping[str, Any]) -> None:
@@ -425,9 +430,55 @@ def append_jsonl(path: str | Path, row: Mapping[str, Any]) -> None:
         if handle is None or handle.closed:
             p = Path(path)
             p.parent.mkdir(parents=True, exist_ok=True)
-            handle = p.open("a", encoding="utf-8", buffering=1)
+            if _JSONL_PART_SUFFIX:
+                part = Path(str(p) + _JSONL_PART_SUFFIX)
+                _JSONL_PARTS[key] = str(part)
+                handle = part.open("w", encoding="utf-8", buffering=1)
+            else:
+                handle = p.open("a", encoding="utf-8", buffering=1)
             _JSONL_HANDLES[key] = handle
         handle.write(line)
+
+
+def flush_jsonl_handles() -> None:
+    with _JSONL_LOCK:
+        for handle in _JSONL_HANDLES.values():
+            if not handle.closed:
+                handle.flush()
+
+
+def start_jsonl_parts(suffix: str) -> None:
+    """In a forked child: drop the inherited handles and write part files."""
+    global _JSONL_LOCK, _JSONL_PART_SUFFIX
+    _JSONL_LOCK = threading.Lock()
+    _JSONL_HANDLES.clear()  # inherited handles are flushed; dropping them closes nothing in the parent
+    _JSONL_PARTS.clear()
+    _JSONL_PART_SUFFIX = str(suffix)
+
+
+def finish_jsonl_parts() -> dict[str, str]:
+    """In a forked child: close the part files; returns {main path: part path}."""
+    with _JSONL_LOCK:
+        for handle in _JSONL_HANDLES.values():
+            if not handle.closed:
+                handle.close()
+        return dict(_JSONL_PARTS)
+
+
+def merge_jsonl_parts(parts: Mapping[str, str]) -> None:
+    """In the parent: append each part file to its main file, then delete it."""
+    for main, part in parts.items():
+        part_path = Path(part)
+        if not part_path.exists():
+            continue
+        with _JSONL_LOCK:
+            handle = _JSONL_HANDLES.get(str(main))
+            if handle is not None and not handle.closed:
+                handle.flush()
+            Path(main).parent.mkdir(parents=True, exist_ok=True)
+            with part_path.open("rb") as src, Path(main).open("ab") as dst:
+                shutil.copyfileobj(src, dst, 16 << 20)
+        part_path.unlink()
 
 
 def infer_market(country: str | None) -> str:

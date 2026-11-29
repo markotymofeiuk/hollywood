@@ -557,7 +557,14 @@ class LLMProvider(ABC):
             minimum=effective_base_delay_sec,
         )
 
-        for attempt in range(1, effective_max_attempts + 1):
+        # HTTP 429 (rate limited) retries do not use up the attempt budget: the
+        # lease penalises that key, so the retry usually runs on another key.
+        # They have their own cap (DATA_SYS_LLM_429_MAX_RETRIES, default 30).
+        max_rate_limited = _env_int("DATA_SYS_LLM_429_MAX_RETRIES", 30, minimum=0)
+        rate_limited = 0
+        attempt = 0
+        while attempt < effective_max_attempts:
+            attempt += 1
             stats.attempts += 1
             lease = None
             if self.key_pool is not None:
@@ -595,16 +602,21 @@ class LLMProvider(ABC):
             except BaseException as exc:
                 last_err = exc
                 stats.errors.append(str(exc))
-                if lease is not None and ("429" in str(exc) or "rate limit" in str(exc).lower()):
+                is_rate_limited = "429" in str(exc) or "rate limit" in str(exc).lower()
+                if lease is not None and is_rate_limited:
                     lease.penalize(_env_float("DATA_SYS_LLM_429_COOLDOWN_SEC", 20.0, minimum=0.0))
 
                 retriable = isinstance(exc, TimeoutError) or _is_retriable(exc)
+                if retriable and is_rate_limited and rate_limited < max_rate_limited:
+                    rate_limited += 1
+                    attempt -= 1  # not counted against DATA_SYS_LLM_MAX_ATTEMPTS
 
                 if (not retriable) or attempt >= effective_max_attempts:
                     break
 
                 stats.retries += 1
-                delay = min(effective_max_delay_sec, effective_base_delay_sec * (2 ** (attempt - 1)))
+                backoff_step = max(0, attempt - 1) + min(rate_limited, 3)
+                delay = min(effective_max_delay_sec, effective_base_delay_sec * (2 ** backoff_step))
                 jitter = delay * 0.25 * rng.random()
                 sleep_for = delay + jitter
                 stats.total_sleep_sec += sleep_for

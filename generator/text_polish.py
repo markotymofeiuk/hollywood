@@ -2,6 +2,7 @@ from __future__ import annotations
 
 import re
 from difflib import SequenceMatcher
+from functools import lru_cache
 from typing import Iterable
 
 
@@ -77,16 +78,42 @@ _BAD_TAGLINE_PATTERNS = (
 )
 
 
+# Precompiled patterns and memoised pure helpers: same results as calling
+# re.sub with the pattern strings, without a regex-cache lookup per call
+# (step 100 setup calls clean_display_text ~10M times at SF1).
+_TOKEN_EDGE_RE = re.compile(r"^[^A-Za-z0-9]+|[^A-Za-z0-9]+$")
+_SPACE_BEFORE_PUNCT_RE = re.compile(r"\s+([:;,.!?])")
+_PUNCT_BEFORE_LETTER_RE = re.compile(r"([:;,.!?])([A-Za-z])")
+_A_BEFORE_VOWEL_RE = re.compile(r"\bA ([AEIOUaeiou])")
+_AN_BEFORE_CONSONANT_RE = re.compile(r"\b([aA])n ([^AEIOUaeiou\W])")
+
+
+@lru_cache(maxsize=1 << 18)
+def _token_key_str(token: str) -> str:
+    return _TOKEN_EDGE_RE.sub("", token).lower()
+
+
 def _token_key(token: object) -> str:
-    return re.sub(r"^[^A-Za-z0-9]+|[^A-Za-z0-9]+$", "", str(token or "")).lower()
+    return _token_key_str(str(token or ""))
 
 
 def clean_display_text(text: object) -> str:
+    if isinstance(text, str):
+        return _clean_display_text_str(text)
+    return _clean_display_text(text)
+
+
+@lru_cache(maxsize=1 << 18)
+def _clean_display_text_str(text: str) -> str:
+    return _clean_display_text(text)
+
+
+def _clean_display_text(text: object) -> str:
     value = " ".join(str(text or "").split()).strip()
     if not value:
         return ""
-    value = re.sub(r"\s+([:;,.!?])", r"\1", value)
-    value = re.sub(r"([:;,.!?])([A-Za-z])", r"\1 \2", value)
+    value = _SPACE_BEFORE_PUNCT_RE.sub(r"\1", value)
+    value = _PUNCT_BEFORE_LETTER_RE.sub(r"\1 \2", value)
     tokens = value.split()
     cleaned: list[str] = []
     for token in tokens:
@@ -97,8 +124,8 @@ def clean_display_text(text: object) -> str:
         cleaned.append(token)
     value = " ".join(cleaned).strip(" -:")
     value = value.replace(" :", ":").replace(" ,", ",")
-    value = re.sub(r"\bA ([AEIOUaeiou])", r"An \1", value)
-    value = re.sub(r"\b([aA])n ([^AEIOUaeiou\W])", lambda m: f"{m.group(1)} {m.group(2)}", value)
+    value = _A_BEFORE_VOWEL_RE.sub(r"An \1", value)
+    value = _AN_BEFORE_CONSONANT_RE.sub(lambda m: f"{m.group(1)} {m.group(2)}", value)
     return value.strip()
 
 

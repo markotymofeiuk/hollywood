@@ -15,6 +15,7 @@ import json
 import os, sys
 import time
 from collections import Counter
+from itertools import groupby
 from contextlib import nullcontext
 from pathlib import Path
 from typing import Any
@@ -44,7 +45,13 @@ from assembly import (
     _generate_tagline, _register_tagline_use, _tagline_reuse_score,
     _canonical_genre_label,
 )
-from policy_runtime import append_jsonl, keyword_rerank_budget_for_movies, rerank_budget_for_movies
+from policy_runtime import (
+    append_jsonl,
+    finish_jsonl_parts,
+    keyword_rerank_budget_for_movies,
+    merge_jsonl_parts,
+    rerank_budget_for_movies,
+)
 from secondary_tables import (
     generate_release_dates, generate_box_office_weekly,
     generate_box_office_daily, generate_box_office_by_territory,
@@ -66,6 +73,21 @@ from feather_sink import (
     STREAMABLE_TABLES, df_to_arrow, make_table_sink, read_table,
 )
 from pipeline_runtime import resolve_workspace
+from step100_parallel import (
+    StateCapture,
+    YearStateAudit,
+    apply_delta,
+    child_setup,
+    fork_map,
+    invalidate_after_merge,
+    replay_graph_calls,
+    share_usage_enabled,
+    share_year_usage,
+    shared_float_array,
+    state_audit_enabled,
+    step100_parallel_mode,
+    step100_workers,
+)
 from step100_resume import (
     GLOBAL_TABLES,
     PER_MOVIE_TABLES,
@@ -1275,7 +1297,174 @@ def assemble_movies(world: WorldState, n_movies: int = 5000,
     # Market competition demand carries across committed-year resumes.
     DEPLETION_BY_TIER = {"Epic": 0.25, "A": 0.15, "Mid": 0.08, "Indie": 0.04, "Micro": 0.02}
 
-    for record in plan_records[resume_start_index:]:
+    def _process_year_boundary(seq_idx: int) -> None:
+        """Close current_year: evolve, checkpoint, snapshot, reset the year buffers."""
+        nonlocal year_bucket, year_buffers, spool_buffered_rows, demand_pool, plateau_recorded
+        # Run evolution for the completed year
+        if year_bucket:
+            evolve_completed_year(int(current_year), year_bucket)
+
+        if memory_audit is not None:
+            process_row = memory_audit.record_process(
+                f"pipeline_year_{current_year}_sample",
+                sample_kind="process_sample",
+                note="Year-boundary process envelope sample after temporal evolution.",
+                metadata={
+                    "year_completed": int(current_year),
+                    "years_evolved": int(evo_stats["years_evolved"]),
+                    "movie_rows_buffered": int(seq_idx),
+                },
+            )
+            milestone = evo_stats["years_evolved"] == 1 or evo_stats["years_evolved"] % 5 == 0
+            if milestone:
+                _record_pipeline_memory_snapshot(
+                    memory_audit,
+                    f"pipeline_year_{current_year}_checkpoint",
+                    world,
+                    accum=global_tables,
+                    metadata={
+                        "year_completed": int(current_year),
+                        "years_evolved": int(evo_stats["years_evolved"]),
+                        "movie_rows_buffered": int(seq_idx),
+                    },
+                    note="Pipeline milestone snapshot after temporal evolution.",
+                )
+            if process_row.get("plateau_hit") and not plateau_recorded:
+                plateau_recorded = True
+                _record_pipeline_memory_snapshot(
+                    memory_audit,
+                    f"pipeline_year_{current_year}_plateau",
+                    world,
+                    accum=global_tables,
+                    metadata={
+                        "year_completed": int(current_year),
+                        "years_evolved": int(evo_stats["years_evolved"]),
+                    },
+                    note="Plateau-triggered snapshot after six consecutive process samples stayed within a 5% private-memory band.",
+                    sample_kind="plateau",
+                )
+
+        try:
+            resume_manager.commit_year(
+                year=int(current_year),
+                seq_idx=int(seq_idx - 1),
+                year_tables=year_buffers,
+                world=world,
+                demand_pool=demand_pool,
+                previous_movies_for_links=previous_movies_for_links,
+                evo_stats=evo_stats,
+            )
+            print(f"  [Checkpoint] {seq_idx:,} movies saved after year {current_year}", flush=True)
+        except Exception as _ce:
+            print(f"  [Checkpoint] Warning: {_ce}", flush=True)
+
+        # === TEMPORAL SNAPSHOT: year-level CSV exports for time-series queries ==
+        # Writes 3 lightweight CSVs per year to snapshots/{year}/:
+        #   edges_active.csv   - all edges with valid_from<=year and valid_to>=year (or null)
+        #   persons_state.csv  - person_id, pop_weight, career_stage at this year
+        #   companies_state.csv - company_id, tier, pop_weight at this year
+        # These allow SQL queries like:
+        #   "Show me the friendship graph in 1998"
+        #   "How did career stages shift from 1990 to 2010?"
+        #   "Which companies changed tier between 1995 and 2005?"
+        _final_year = int(plan_records[-1]["year"]) if plan_records else 2025
+        _is_snapshot_year = (current_year % 10 == 0) or (current_year == _final_year)
+        if checkpoint_dir and yearly_snapshots_enabled and _is_snapshot_year:
+            try:
+                _snap_dir = os.path.join(checkpoint_dir, "snapshots", str(current_year))
+                os.makedirs(_snap_dir, exist_ok=True)
+
+                # 1. Active edges at this year
+                graph = getattr(world, "graph", None)
+                if graph is not None:
+                    _n_edges = graph.materialize_legacy_csv(
+                        os.path.join(_snap_dir, "edges_active.csv"),
+                        current_year,
+                    )
+                    _n_all = 0
+                elif getattr(world, "edge_graph", None) is not None:
+                    _active_edges = []
+                    _all_edges = []
+                    for _e in world.edge_graph.edges:
+                        try:
+                            _vf = _e.get("valid_from")
+                            _vt = _e.get("valid_to")
+                            _edge_row = {
+                                "src_id": _e.get("src_id"),
+                                "dst_id": _e.get("dst_id"),
+                                "edge_type": _e.get("edge_type"),
+                                "sign": _e.get("sign"),
+                                "weight": round(float(_e.get("weight", 0.0) or 0.0), 4),
+                                "source_kind": _e.get("source_kind", ""),
+                                "valid_from": _vf,
+                                "valid_to": _vt,
+                            }
+                            # V17: ALL edges go into edges_all.csv (full temporal history)
+                            _all_edges.append(_edge_row)
+                            # Active-only filter for edges_active.csv
+                            _vf_ok = (_vf is None or int(_vf) <= current_year)
+                            _vt_ok = (_vt is None or int(_vt) >= current_year)
+                            if _vf_ok and _vt_ok:
+                                _active_edges.append(_edge_row)
+                        except Exception:
+                            continue
+                    if _active_edges:
+                        pd.DataFrame(_active_edges).to_csv(
+                            os.path.join(_snap_dir, "edges_active.csv"), index=False
+                        )
+                    # V17: Save complete edge history (active + expired) for temporal studies.
+                    # This preserves edges that existed in the past but have since expired,
+                    # enabling queries like "show all friendships that ended before 2005".
+                    if _all_edges:
+                        pd.DataFrame(_all_edges).to_csv(
+                            os.path.join(_snap_dir, "edges_all.csv"), index=False
+                        )
+
+                # 2. Person state
+                if world.persons is not None:
+                    _cols = ["person_id", "name", "career_stage", "pop_weight",
+                             "debut_year", "retirement_year", "peak_start", "peak_end"]
+                    _pcols = [c for c in _cols if c in world.persons.columns]
+                    world.persons[_pcols].to_csv(
+                        os.path.join(_snap_dir, "persons_state.csv"), index=False
+                    )
+
+                # 3. Company state
+                if world.companies is not None:
+                    _ccols_want = ["company_id", "name", "tier", "pop_weight",
+                                   "founded_year", "defunct_year"]
+                    _ccols = [c for c in _ccols_want if c in world.companies.columns]
+                    world.companies[_ccols].to_csv(
+                        os.path.join(_snap_dir, "companies_state.csv"), index=False
+                    )
+
+                _n_edges = _n_edges if "_n_edges" in locals() else (len(_active_edges) if "_active_edges" in locals() else 0)
+                _n_all = _n_all if "_n_all" in locals() else (len(_all_edges) if "_all_edges" in locals() else 0)
+                print(f"  [Snapshot] Year {current_year}: "
+                      f"{_n_edges} active / {_n_all} total edges / "
+                      f"{len(world.persons) if world.persons is not None else 0} persons / "
+                      f"{len(world.companies) if world.companies is not None else 0} companies", flush=True)
+            except Exception as _se:
+                print(f"  [Snapshot] Warning: {_se}", flush=True)
+
+        year_bucket = []
+        year_buffers = {name: [] for name in PER_MOVIE_TABLES}
+        spool_buffered_rows = 0
+        _trim_generation_caches_after_year(int(current_year))
+        gc.collect()
+        # G4-FIX: Carry 50% of demand depletion into the next year.
+        # Real market saturation is sticky -- if Horror was saturated in 2019,
+        # studios reduce Horror output in 2020 too. A hard reset was unrealistic.
+        demand_pool = {k: 0.5 + 0.5 * v for k, v in demand_pool.items()}
+
+        # E3-FIX: index_add_edge() / index_expire_edge() keep the affinity index
+        # current incrementally (O(1) per edge). No full rebuild needed here.
+        # _pending_affinity_rebuild flag retained for safety but never set.
+        pass  # no-op: index stays current via incremental updates
+
+    def _assemble_record(record: dict[str, Any]) -> None:
+        """Assemble one planned movie (crossing a year boundary first if needed)."""
+        nonlocal current_year
         seq_idx = int(record.get("seq_idx", 0))
         year = int(record.get("year", 0))
         mid = int(record.get("movie_id", 0))
@@ -1301,167 +1490,13 @@ def assemble_movies(world: WorldState, n_movies: int = 5000,
             _log_movie_progress(base_dir, payload)
         # === Year boundary: evolve world state ========================
         if current_year is not None and year != current_year:
-            # Run evolution for the completed year
-            if year_bucket:
-                evolve_completed_year(int(current_year), year_bucket)
-
-            if memory_audit is not None:
-                process_row = memory_audit.record_process(
-                    f"pipeline_year_{current_year}_sample",
-                    sample_kind="process_sample",
-                    note="Year-boundary process envelope sample after temporal evolution.",
-                    metadata={
-                        "year_completed": int(current_year),
-                        "years_evolved": int(evo_stats["years_evolved"]),
-                        "movie_rows_buffered": int(seq_idx),
-                    },
-                )
-                milestone = evo_stats["years_evolved"] == 1 or evo_stats["years_evolved"] % 5 == 0
-                if milestone:
-                    _record_pipeline_memory_snapshot(
-                        memory_audit,
-                        f"pipeline_year_{current_year}_checkpoint",
-                        world,
-                        accum=global_tables,
-                        metadata={
-                            "year_completed": int(current_year),
-                            "years_evolved": int(evo_stats["years_evolved"]),
-                            "movie_rows_buffered": int(seq_idx),
-                        },
-                        note="Pipeline milestone snapshot after temporal evolution.",
-                    )
-                if process_row.get("plateau_hit") and not plateau_recorded:
-                    plateau_recorded = True
-                    _record_pipeline_memory_snapshot(
-                        memory_audit,
-                        f"pipeline_year_{current_year}_plateau",
-                        world,
-                        accum=global_tables,
-                        metadata={
-                            "year_completed": int(current_year),
-                            "years_evolved": int(evo_stats["years_evolved"]),
-                        },
-                        note="Plateau-triggered snapshot after six consecutive process samples stayed within a 5% private-memory band.",
-                        sample_kind="plateau",
-                    )
-
-            try:
-                resume_manager.commit_year(
-                    year=int(current_year),
-                    seq_idx=int(seq_idx - 1),
-                    year_tables=year_buffers,
-                    world=world,
-                    demand_pool=demand_pool,
-                    previous_movies_for_links=previous_movies_for_links,
-                    evo_stats=evo_stats,
-                )
-                print(f"  [Checkpoint] {seq_idx:,} movies saved after year {current_year}", flush=True)
-            except Exception as _ce:
-                print(f"  [Checkpoint] Warning: {_ce}", flush=True)
-
-            # === TEMPORAL SNAPSHOT: year-level CSV exports for time-series queries ==
-            # Writes 3 lightweight CSVs per year to snapshots/{year}/:
-            #   edges_active.csv   - all edges with valid_from<=year and valid_to>=year (or null)
-            #   persons_state.csv  - person_id, pop_weight, career_stage at this year
-            #   companies_state.csv - company_id, tier, pop_weight at this year
-            # These allow SQL queries like:
-            #   "Show me the friendship graph in 1998"
-            #   "How did career stages shift from 1990 to 2010?"
-            #   "Which companies changed tier between 1995 and 2005?"
-            _final_year = int(plan_records[-1]["year"]) if plan_records else 2025
-            _is_snapshot_year = (current_year % 10 == 0) or (current_year == _final_year)
-            if checkpoint_dir and yearly_snapshots_enabled and _is_snapshot_year:
-                try:
-                    _snap_dir = os.path.join(checkpoint_dir, "snapshots", str(current_year))
-                    os.makedirs(_snap_dir, exist_ok=True)
-
-                    # 1. Active edges at this year
-                    graph = getattr(world, "graph", None)
-                    if graph is not None:
-                        _n_edges = graph.materialize_legacy_csv(
-                            os.path.join(_snap_dir, "edges_active.csv"),
-                            current_year,
-                        )
-                        _n_all = 0
-                    elif getattr(world, "edge_graph", None) is not None:
-                        _active_edges = []
-                        _all_edges = []
-                        for _e in world.edge_graph.edges:
-                            try:
-                                _vf = _e.get("valid_from")
-                                _vt = _e.get("valid_to")
-                                _edge_row = {
-                                    "src_id": _e.get("src_id"),
-                                    "dst_id": _e.get("dst_id"),
-                                    "edge_type": _e.get("edge_type"),
-                                    "sign": _e.get("sign"),
-                                    "weight": round(float(_e.get("weight", 0.0) or 0.0), 4),
-                                    "source_kind": _e.get("source_kind", ""),
-                                    "valid_from": _vf,
-                                    "valid_to": _vt,
-                                }
-                                # V17: ALL edges go into edges_all.csv (full temporal history)
-                                _all_edges.append(_edge_row)
-                                # Active-only filter for edges_active.csv
-                                _vf_ok = (_vf is None or int(_vf) <= current_year)
-                                _vt_ok = (_vt is None or int(_vt) >= current_year)
-                                if _vf_ok and _vt_ok:
-                                    _active_edges.append(_edge_row)
-                            except Exception:
-                                continue
-                        if _active_edges:
-                            pd.DataFrame(_active_edges).to_csv(
-                                os.path.join(_snap_dir, "edges_active.csv"), index=False
-                            )
-                        # V17: Save complete edge history (active + expired) for temporal studies.
-                        # This preserves edges that existed in the past but have since expired,
-                        # enabling queries like "show all friendships that ended before 2005".
-                        if _all_edges:
-                            pd.DataFrame(_all_edges).to_csv(
-                                os.path.join(_snap_dir, "edges_all.csv"), index=False
-                            )
-
-                    # 2. Person state
-                    if world.persons is not None:
-                        _cols = ["person_id", "name", "career_stage", "pop_weight",
-                                 "debut_year", "retirement_year", "peak_start", "peak_end"]
-                        _pcols = [c for c in _cols if c in world.persons.columns]
-                        world.persons[_pcols].to_csv(
-                            os.path.join(_snap_dir, "persons_state.csv"), index=False
-                        )
-
-                    # 3. Company state
-                    if world.companies is not None:
-                        _ccols_want = ["company_id", "name", "tier", "pop_weight",
-                                       "founded_year", "defunct_year"]
-                        _ccols = [c for c in _ccols_want if c in world.companies.columns]
-                        world.companies[_ccols].to_csv(
-                            os.path.join(_snap_dir, "companies_state.csv"), index=False
-                        )
-
-                    _n_edges = _n_edges if "_n_edges" in locals() else (len(_active_edges) if "_active_edges" in locals() else 0)
-                    _n_all = _n_all if "_n_all" in locals() else (len(_all_edges) if "_all_edges" in locals() else 0)
-                    print(f"  [Snapshot] Year {current_year}: "
-                          f"{_n_edges} active / {_n_all} total edges / "
-                          f"{len(world.persons) if world.persons is not None else 0} persons / "
-                          f"{len(world.companies) if world.companies is not None else 0} companies", flush=True)
-                except Exception as _se:
-                    print(f"  [Snapshot] Warning: {_se}", flush=True)
-
-            year_bucket = []
-            year_buffers = {name: [] for name in PER_MOVIE_TABLES}
-            spool_buffered_rows = 0
-            _trim_generation_caches_after_year(int(current_year))
-            gc.collect()
-            # G4-FIX: Carry 50% of demand depletion into the next year.
-            # Real market saturation is sticky -- if Horror was saturated in 2019,
-            # studios reduce Horror output in 2020 too. A hard reset was unrealistic.
-            demand_pool = {k: 0.5 + 0.5 * v for k, v in demand_pool.items()}
-
-            # E3-FIX: index_add_edge() / index_expire_edge() keep the affinity index
-            # current incrementally (O(1) per edge). No full rebuild needed here.
-            # _pending_affinity_rebuild flag retained for safety but never set.
-            pass  # no-op: index stays current via incremental updates
+            if state_audit is not None:
+                state_audit.year_finished(world, movies=year_movie_count[0])
+            _process_year_boundary(seq_idx)
+        if state_audit is not None and year != current_year:
+            state_audit.year_started(world, year)
+            year_movie_count[0] = 0
+        year_movie_count[0] += 1
 
         current_year = year
 
@@ -1555,7 +1590,11 @@ def assemble_movies(world: WorldState, n_movies: int = 5000,
         # Step 6: Financials (latent-driven correlated model)
         genre = concept["genre"]
         demand_key = (year, genre)
-        remaining_demand = demand_pool.get(demand_key, 1.0)
+        shared_slot = shared_demand["slots"].get(demand_key) if shared_demand["array"] is not None else None
+        if shared_slot is None:
+            remaining_demand = demand_pool.get(demand_key, 1.0)
+        else:  # parallel shard: the year's demand is shared live across shards
+            remaining_demand = float(shared_demand["array"][shared_slot])
         with _speed_scope(speed_audit, "movie.compute_financials", category="movie_selection", metadata={"movie_id": int(mid), "year": int(year)}):
             fin = compute_financials(world, concept, cast, director_id, companies,
                                      demand_factor=remaining_demand)
@@ -1563,6 +1602,9 @@ def assemble_movies(world: WorldState, n_movies: int = 5000,
         # Deplete demand pool after this movie
         depletion = DEPLETION_BY_TIER.get(concept["tier"], 0.08)
         demand_pool[demand_key] = max(0.1, remaining_demand * (1.0 - depletion))
+        if shared_slot is not None:
+            shared_array = shared_demand["array"]
+            shared_array[shared_slot] = max(0.1, float(shared_array[shared_slot]) * (1.0 - depletion))
 
         # Step 7: Keywords (D25: pass company_ids for cluster routing)
         with _speed_scope(speed_audit, "movie.pick_keywords", category="movie_selection", metadata={"movie_id": int(mid), "year": int(year)}):
@@ -2038,6 +2080,162 @@ def assemble_movies(world: WorldState, n_movies: int = 5000,
                 },
             )
 
+    # === Parallel step 100 (DATA_SYS_STEP100_WORKERS > 0) ===============
+    # Each year: boundary and franchise installments (the "head") run here;
+    # the remaining movies are split round-robin over forked shards that
+    # assemble against a copy-on-write view of the world; their state deltas,
+    # graph calls, rows and logs are merged back in shard order.
+    # PARALLEL_MODE=exact runs each whole year in one child (must reproduce
+    # the serial run byte for byte; tests the capture/merge machinery).
+    parallel_workers = step100_workers()
+    parallel_mode = step100_parallel_mode()
+    parallel_strict = str(os.getenv("DATA_SYS_STEP100_STRICT", "") or "").strip().lower() in {"1", "true", "yes", "on"}
+    min_shard_movies = max(1, int(os.getenv("DATA_SYS_STEP100_MIN_SHARD_MOVIES", "50") or 50))
+
+    # Shard mode: the year's genre demand lives in a shared array while shards run.
+    shared_demand: dict[str, Any] = {"array": None, "slots": {}}
+
+    def _is_head_record(record: dict[str, Any]) -> bool:
+        return bool((record.get("concept") or {}).get("franchise"))
+
+    def _assemble_shard(part: list[dict[str, Any]], shard: int, shards: int, year: int, reseed: bool) -> dict[str, Any]:
+        nonlocal year_buffers, spool_buffered_rows
+        recorder = child_setup(world, shard=shard, shards=shards, year=year, reseed=reseed, resume_manager=resume_manager)
+        year_buffers = {name: [] for name in PER_MOVIE_TABLES}
+        spool_buffered_rows = 0
+        capture = StateCapture(world, strict=parallel_strict)
+        n_links = len(previous_movies_for_links)
+        n_bucket = len(year_bucket)
+        demand_before = dict(demand_pool)
+        evo_before = dict(evo_stats)
+        started = time.perf_counter()
+        for record in part:
+            _assemble_record(record)
+        rows = None
+        if spool_rows_limit > 0:
+            if any(year_buffers.values()):
+                resume_manager.spool_year_tables(year=int(year), year_tables=year_buffers)
+        else:
+            rows = year_buffers
+        demand_changes = {
+            key: (demand_before.get(key), value)
+            for key, value in demand_pool.items()
+            if demand_before.get(key) != value
+        }
+        evo_changes = {
+            key: value - evo_before.get(key, 0)
+            for key, value in evo_stats.items()
+            if isinstance(value, (int, float)) and value != evo_before.get(key, 0)
+        }
+        return {
+            "delta": capture.delta(world, include_new_caches=not reseed),
+            "graph_calls": recorder.calls,
+            "rows": rows,
+            "links": previous_movies_for_links[n_links:],
+            "bucket": year_bucket[n_bucket:],
+            "demand": demand_changes,
+            "evo": evo_changes,
+            "jsonl_parts": finish_jsonl_parts(),
+            "rng": None if reseed else (world.rng.get_state(), world.py_rng.getstate()),
+            "movies": len(part),
+            "seconds": round(time.perf_counter() - started, 2),
+        }
+
+    def _merge_shard(result: dict[str, Any], *, first: bool) -> None:
+        nonlocal spool_buffered_rows
+        apply_delta(world, result["delta"], first=first)
+        graph = getattr(world, "graph", None)
+        if graph is not None and result["graph_calls"]:
+            replay_graph_calls(graph, result["graph_calls"])
+        for table_name, rows in (result["rows"] or {}).items():
+            if rows:
+                year_buffers.setdefault(table_name, []).extend(rows)
+                spool_buffered_rows += len(rows)
+        previous_movies_for_links.extend(result["links"])
+        year_bucket.extend(result["bucket"])
+        for key, (before, after) in result["demand"].items():
+            current = demand_pool.get(key)
+            if current is None or (before is not None and current == before):
+                demand_pool[key] = after
+            else:
+                base = before if before is not None else 1.0
+                demand_pool[key] = max(0.1, current * (after / base))
+        for key, amount in result["evo"].items():
+            evo_stats[key] = evo_stats.get(key, 0) + amount
+        merge_jsonl_parts(result["jsonl_parts"])
+        if result["rng"] is not None:
+            world.rng.set_state(result["rng"][0])
+            world.py_rng.setstate(result["rng"][1])
+
+    def _assemble_year_parallel(records: list[dict[str, Any]], workers: int) -> None:
+        nonlocal current_year
+        first = records[0]
+        year = int(first.get("year", 0))
+        if current_year is not None and year != current_year:
+            _process_year_boundary(int(first.get("seq_idx", 0)))
+        current_year = year
+        if parallel_mode == "exact":
+            head, parts = [], [records]
+        else:
+            head = [record for record in records if _is_head_record(record)]
+            tail = [record for record in records if not _is_head_record(record)]
+            shards = max(1, min(int(workers), len(tail) // min_shard_movies))
+            parts = [tail[i::shards] for i in range(shards)] if tail else []
+        started = time.perf_counter()
+        for record in head:
+            _assemble_record(record)
+        head_sec = time.perf_counter() - started
+        if not parts:
+            return
+        if parallel_mode == "shard" and len(parts) == 1 and len(parts[0]) < min_shard_movies:
+            for record in parts[0]:
+                _assemble_record(record)
+            return
+        reseed = parallel_mode == "shard"
+        if reseed and share_usage_enabled() and str(os.getenv("DATA_SYS_STEP100_PARTITION", "none") or "none").strip().lower() != "hash":
+            share_year_usage(world, year)
+            keys = sorted({(year, str((record.get("concept") or {}).get("genre", ""))) for part in parts for record in part})
+            shared_demand["slots"] = {key: i for i, key in enumerate(keys)}
+            shared_demand["array"] = shared_float_array([float(demand_pool.get(key, 1.0)) for key in keys])
+        tasks = [
+            (lambda part=part, shard=shard: _assemble_shard(part, shard, len(parts), year, reseed))
+            for shard, part in enumerate(parts)
+        ]
+        started = time.perf_counter()
+        results = fork_map(tasks)
+        shards_sec = time.perf_counter() - started
+        started = time.perf_counter()
+        for shard, result in enumerate(results):
+            _merge_shard(result, first=(shard == 0))
+        if shared_demand["array"] is not None:
+            touched = {key for result in results for key in result["demand"]}
+            for key, slot in shared_demand["slots"].items():
+                if key in touched:
+                    demand_pool[key] = float(shared_demand["array"][slot])
+            shared_demand["array"], shared_demand["slots"] = None, {}
+        invalidate_after_merge(world, year)
+        merge_sec = time.perf_counter() - started
+        slowest = max(float(result["seconds"]) for result in results)
+        print(
+            f"  [Parallel] Year {year}: head {len(head)} movies {head_sec:.1f}s; "
+            f"{sum(len(part) for part in parts)} movies in {len(parts)} shards {shards_sec:.1f}s "
+            f"(slowest shard {slowest:.1f}s); merge {merge_sec:.1f}s",
+            flush=True,
+        )
+
+    state_audit = YearStateAudit(base_dir) if state_audit_enabled() and parallel_workers <= 0 else None
+    year_movie_count = [0]
+    pending_records = plan_records[resume_start_index:]
+    if parallel_workers <= 0:
+        for record in pending_records:
+            _assemble_record(record)
+    else:
+        print(f"  [Parallel] step 100 with {parallel_workers} workers, mode={parallel_mode}", flush=True)
+        for _year, year_group in groupby(pending_records, key=lambda record: int(record.get("year", 0))):
+            _assemble_year_parallel(list(year_group), parallel_workers)
+    if state_audit is not None:
+        state_audit.year_finished(world, movies=year_movie_count[0])
+
     # ─── Final year-boundary evolution for the last year ───────────────
     if year_bucket and current_year is not None:
         evolve_completed_year(int(current_year), year_bucket)
@@ -2511,9 +2709,12 @@ def main(base_dir: str = None, n_movies: int = None,
     )
     speed_audit = _get_speed_audit_recorder(base_dir, default_experiment="pipeline-speed")
 
+    # DATA_SYS_STEP100_SEED: a different step-100 seed (seed-to-seed variation
+    # for the parallel acceptance test); unset = the snapshot seed as before.
+    step100_seed = str(os.getenv("DATA_SYS_STEP100_SEED", "") or "").strip()
     world = WorldState(
         base_dir,
-        seed=SNAPSHOT_CONFIG["seed"],
+        seed=int(step100_seed) if step100_seed else SNAPSHOT_CONFIG["seed"],
         config_path=config_path,
         workspace=workspace,
     )

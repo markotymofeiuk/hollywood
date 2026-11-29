@@ -72,6 +72,7 @@ from utils import (
     normalize_weights,
     project_genres_to_company_basis,
 )
+from step100_parallel import shard_filter, shard_index_mask
 from policy_runtime import (
     append_jsonl,
     bucket_for_year,
@@ -1269,6 +1270,15 @@ def _shortlist_budget(world: WorldState, kind: str, default: int) -> int:
     return max(8, int(base))
 
 
+def _sorted_index_difference(values: np.ndarray, remove: np.ndarray, size: int) -> np.ndarray:
+    """np.setdiff1d(values, remove) for sorted unique indices in [0, size):
+    the same values, order and dtype, with a mask instead of a sort per call."""
+    keep = np.zeros(int(size), dtype=bool)
+    keep[values] = True
+    keep[remove] = False
+    return np.flatnonzero(keep).astype(values.dtype, copy=False)
+
+
 def _shortlist_indices(weights: np.ndarray, shortlist_size: int, rng, exploration_share: float = 0.25) -> np.ndarray:
     w = np.asarray(weights, dtype=float)
     valid = np.flatnonzero(w > 0)
@@ -1284,7 +1294,7 @@ def _shortlist_indices(weights: np.ndarray, shortlist_size: int, rng, exploratio
     explore_size = shortlist_size - anchor.size
     if explore_size <= 0:
         return anchor[:shortlist_size]
-    remaining = np.setdiff1d(valid, anchor, assume_unique=False)
+    remaining = _sorted_index_difference(valid, anchor, w.size)  # == np.setdiff1d(valid, anchor)
     if remaining.size == 0:
         return anchor[:shortlist_size]
     deep_share = _env_float("DATA_SYS_SHORTLIST_DEEP_EXPLORATION_SHARE", 0.35, 0.0, 0.80)
@@ -1298,7 +1308,7 @@ def _shortlist_indices(weights: np.ndarray, shortlist_size: int, rng, exploratio
         band_weights = normalize_weights(w[band])
         picks.append(rng.choice(band, size=min(band_explore_size, band.size), replace=False, p=band_weights))
     if deep_size > 0:
-        deep_pool = np.setdiff1d(remaining, band, assume_unique=False)
+        deep_pool = _sorted_index_difference(remaining, band, w.size)  # == np.setdiff1d(remaining, band)
         if deep_pool.size == 0:
             deep_pool = remaining
         deep_weights = normalize_weights(np.sqrt(np.maximum(w[deep_pool], 0.0)) + 1e-9)
@@ -1612,7 +1622,7 @@ def _get_cast_year_cache(world: WorldState, year: int) -> CastYearCache:
         mask = _build_year_mask(world.actors, year)
         world._year_cache[year] = mask
 
-    candidates = world.actors.loc[mask].reset_index(drop=True)
+    candidates = shard_filter(world.actors.loc[mask], "person_id", year).reset_index(drop=True)
     pids = candidates["person_id"].astype(int).to_numpy()
     if "peak_start" in candidates.columns:
         peak_start = pd.to_numeric(candidates["peak_start"], errors="coerce").fillna(1900).astype(int).to_numpy()
@@ -1762,7 +1772,7 @@ def _get_crew_year_pool(world: WorldState, role: str, year: int) -> CrewYearPool
         return None
 
     mask = _build_year_mask(pool, year)
-    active = pool.loc[mask].reset_index(drop=True)
+    active = shard_filter(pool.loc[mask], "person_id", year).reset_index(drop=True)
     if len(active) == 0:
         return None
     weights = active.get("pop_weight", pd.Series(np.ones(len(active), dtype=float))).astype(float).to_numpy()
@@ -3051,6 +3061,7 @@ def _director_year_view(world: WorldState, year: int) -> dict:
         soft = dirs[(span >= 0) & (span <= 60)]
         if len(soft) >= 3:
             dirs = soft
+    dirs = shard_filter(dirs, "person_id", year)
     dir_pids = dirs["person_id"].astype(int).values
     director_recent = getattr(world, "director_recent", {}) or {}
     view = {
@@ -3326,6 +3337,7 @@ def _company_year_view(world: WorldState, year: int) -> dict:
         active = active[active["defunct_year"].isna() | (active["defunct_year"].fillna(2100).astype(float) >= float(year))]
     if len(active) < 3:
         active = comps
+    active = shard_filter(active, "company_id", year)
     cids_all = active["company_id"].astype(int).values
     company_recent = getattr(world, "company_recent", {}) or {}
     view = {
@@ -3726,6 +3738,9 @@ def _pick_character_name(genre: str, archetype: str, slot: int, world: WorldStat
     def _select_from_indices(indices: np.ndarray, *, prefer_clean: bool) -> str | None:
         if indices.size == 0:
             return None
+        shard_keep = shard_index_mask(indices, 104729)
+        if shard_keep is not None and bool(shard_keep.any()):
+            indices = indices[shard_keep]
         name_source = name_cache["clean_names"] if prefer_clean else name_cache["raw_names"]
         clean_source = name_cache["clean_names"]
 
@@ -5355,6 +5370,9 @@ def pick_title(world: WorldState, concept: dict) -> tuple[str, str, bool]:
     if world.title_bank is not None and len(world.title_bank) > 0:
         tb = world.title_bank
         candidate_idx = _title_bank_candidate_indices(world, genre)
+        shard_keep = shard_index_mask(candidate_idx, 7919)
+        if shard_keep is not None and bool(shard_keep.any()):
+            candidate_idx = candidate_idx[shard_keep]
         if candidate_idx.size > 0:
             title_ok_all = tb["_title_ok_static"].to_numpy(dtype=bool) if "_title_ok_static" in tb.columns else None
             if title_ok_all is not None:

@@ -741,8 +741,15 @@ class Step100ResumeManager:
     ) -> int:
         year_dir = self.spool_dir / f"year={int(year)}"
         year_dir.mkdir(parents=True, exist_ok=True)
-        existing = sorted(year_dir.glob("chunk=*"))
-        chunk_dir = year_dir / f"chunk={len(existing) + 1:06d}"
+        # Parallel step 100 shards spool to chunk=<prefix>NNNNNN, which sort
+        # after the parent's chunk=NNNNNN and in shard order.
+        prefix = str(getattr(self, "chunk_prefix", "") or "")
+        if prefix:
+            existing = sorted(year_dir.glob(f"chunk={prefix}*"))
+            chunk_dir = year_dir / f"chunk={prefix}{len(existing) + 1:06d}"
+        else:
+            existing = sorted(year_dir.glob("chunk=*"))
+            chunk_dir = year_dir / f"chunk={len(existing) + 1:06d}"
         chunk_dir.mkdir(parents=True, exist_ok=True)
 
         rows_written = 0
