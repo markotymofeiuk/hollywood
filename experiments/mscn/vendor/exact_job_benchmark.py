@@ -1370,6 +1370,7 @@ def beam_search_query(
     accept_witness_hit: bool,
     skip_joint_witness: bool,
     final_beam_out: list[BeamCandidate] | None = None,
+    pool_limit: int = 0,
 ) -> tuple[dict[int, tuple[str, ...]], int, list[str]]:
     evaluation_cache: dict[tuple[tuple[int, tuple[str, ...]], ...], tuple[int, str | None]] = {}
     relaxed_support_cache: dict[tuple[tuple[tuple[int, tuple[str, ...]], ...], int], tuple[int, str | None]] = {}
@@ -1528,6 +1529,7 @@ def beam_search_query(
                 best_by_state[state_key] = item
         return list(best_by_state.values())
 
+    evaluated: list[BeamCandidate] = list(beam) if pool_limit > 0 else []
     beam = sorted(dedupe(beam), key=score, reverse=True)[:beam_width]
     if accept_witness_hit:
         witness_hits = [item for item in beam if item.actual > 0 and item.error is None]
@@ -1570,12 +1572,21 @@ def beam_search_query(
                         relaxed_support=relaxed_support,
                     )
                 )
+        if pool_limit > 0:
+            evaluated.extend(expanded)
         beam = sorted(dedupe(expanded), key=score, reverse=True)[:beam_width]
 
     if final_beam_out is not None:
         # The whole final beam, best first (beam[0] is the accepted state), for
         # a later selection step that compares candidates across engines.
         final_beam_out.extend(beam)
+        if pool_limit > 0:
+            # --emit-pool N: also the best other states evaluated on the way
+            # (every evaluated state is a complete query: unchanged slots keep
+            # the source literals), nonempty and error-free, up to N in total.
+            seen = {tuple(sorted(item.state.items())) for item in beam}
+            extra = [item for item in dedupe(evaluated) if item.actual > 0 and item.error is None and tuple(sorted(item.state.items())) not in seen]
+            final_beam_out.extend(sorted(extra, key=score, reverse=True)[: max(0, pool_limit - len(beam))])
     best_candidate = beam[0]
     best_state = best_candidate.state
     best_error = best_candidate.error
@@ -2072,6 +2083,7 @@ def run_benchmark(args: argparse.Namespace) -> dict[str, Any]:
             accept_witness_hit=bool(args.accept_witness_hit),
             skip_joint_witness=bool(args.skip_joint_witness),
             final_beam_out=final_beam,
+            pool_limit=int(args.emit_pool),
         )
         if final_beam:
             candidate_rows.extend(
@@ -2301,6 +2313,12 @@ def build_parser() -> argparse.ArgumentParser:
         action="store_true",
         help="Also write every nonempty final-beam state per query (candidates/<dataset>/<query>/<rank>.sql "
         "and candidates.csv with exact counts) for a later cross-engine selection step.",
+    )
+    parser.add_argument(
+        "--emit-pool",
+        type=int,
+        default=0,
+        help="With --emit-candidates: also emit the best other evaluated nonempty states, up to N candidates per query (0 = final beam only).",
     )
     parser.add_argument(
         "--fail-on-adapted-duplicates",
