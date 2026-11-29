@@ -882,6 +882,33 @@ def _clean_model_name(value: object) -> str | None:
     return model or None
 
 
+def _single_copy_run_logs(env: dict[str, str]) -> None:
+    """DATA_SYS_SINGLE_RUN_LOGS=1: write each append-only run log once.
+
+    The movie selection log, the movie progress log and the LLM usage log are
+    appended to a run-id file and to a "latest" file; the run id is fixed for a
+    workspace, so the two are identical (about 5 GB extra at SF1, 50 GB at
+    SF10). Here the latest name becomes a symlink to the run-id file and the
+    writers get the same path twice (they skip a duplicate target). A workspace
+    that already has two separate copies keeps writing both.
+    """
+    for primary_key, latest_key in (
+        ("DATA_SYS_DECISION_LOG", "DATA_SYS_DECISION_LOG_LATEST"),
+        ("DATA_SYS_MOVIE_PROGRESS_LOG", "DATA_SYS_MOVIE_PROGRESS_LOG_LATEST"),
+        ("DATA_SYS_LLM_USAGE_LOG", "DATA_SYS_LLM_USAGE_LOG_LATEST"),
+    ):
+        primary, latest = Path(env[primary_key]), Path(env[latest_key])
+        if primary == latest:
+            continue
+        if latest.exists() and not latest.is_symlink():
+            continue
+        primary.parent.mkdir(parents=True, exist_ok=True)
+        primary.touch(exist_ok=True)
+        if not latest.is_symlink():
+            latest.symlink_to(primary.name)
+        env[latest_key] = env[primary_key]
+
+
 def _resolve_step_model(args: argparse.Namespace, *, step_id: int, script: str) -> str | None:
     general_model = _clean_model_name(getattr(args, "model", None))
     bootstrap_model = _clean_model_name(getattr(args, "bootstrap_model", None))
@@ -1392,6 +1419,8 @@ def _run_step(step: dict, args: argparse.Namespace) -> bool:
         env["DATA_SYS_LLM_USAGE_LOG_LATEST"] = str(llm_usage_log_path(BASE_DIR))
         env["DATA_SYS_RESEARCH_AUDIT"] = str(research_audit_path_for_run(BASE_DIR, str(getattr(args, "run_id", "run"))))
         env["DATA_SYS_RESEARCH_AUDIT_LATEST"] = str(research_audit_path(BASE_DIR))
+        if str(env.get("DATA_SYS_SINGLE_RUN_LOGS", "") or "").strip().lower() in {"1", "true", "yes", "on"}:
+            _single_copy_run_logs(env)
         env["DATA_SYS_STEP_ID"] = str(step["id"])
         env["DATA_SYS_STEP_NAME"] = str(step["name"])
         env["DATA_SYS_PIPELINE_MODE"] = str(args.mode)
@@ -1661,8 +1690,18 @@ def main() -> None:
     failed = 0
     t0 = time.time()
 
+    # DATA_SYS_SIDE_STEPS=50,60: run those steps early in a side workspace (side_steps.py).
+    import side_steps
+
+    side_step_ids = [sid for sid in side_steps.requested() if any(step["id"] == sid for step in steps)]
+    side_step_ids = [sid for sid in side_step_ids if steps and steps[0]["id"] < sid]
+    if side_step_ids and not args.force:
+        side_steps.spawn(BASE_DIR, side_step_ids, sys.argv[1:])
+
     for step in steps:
         sid = step["id"]
+        if sid in side_step_ids and not args.force:
+            side_steps.adopt(BASE_DIR, sid)
         extension_sensitive = bool(args.extend_step100 and (step.get("rerun_on_extend") or step.get("force_on_extend")))
         force_this_step = bool(args.force or (args.extend_step100 and step.get("force_on_extend")))
         if step.get("enabled") is False:

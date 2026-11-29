@@ -5,6 +5,8 @@ import os
 import random
 import shutil
 import gc
+import sys
+import traceback
 from collections import Counter, defaultdict
 from pathlib import Path
 from typing import Any, Iterable
@@ -227,6 +229,25 @@ def _rows_to_dataframe(rows: Any, table_name: str) -> pd.DataFrame:
         if field.name not in df.columns:
             df[field.name] = None
     return df[[field.name for field in schema]]
+
+
+def _async_commit_enabled() -> bool:
+    return str(os.getenv("DATA_SYS_STEP100_ASYNC_COMMIT", "") or "").strip().lower() in {"1", "true", "yes", "on"}
+
+
+def _graph_checkpoint_mode() -> str:
+    return str(os.getenv("DATA_SYS_STEP100_GRAPH_CHECKPOINT_MODE", "full") or "full").strip().lower()
+
+
+def _wait_for_commit_writers(resume_dir: Path) -> None:
+    lock_path = Path(resume_dir) / "commit.lock"
+    if not lock_path.exists():
+        return
+    import fcntl
+
+    with open(lock_path, "a", encoding="utf-8") as lock:
+        fcntl.flock(lock, fcntl.LOCK_EX)
+        fcntl.flock(lock, fcntl.LOCK_UN)
 
 
 def _runtime_state_payload(
@@ -455,6 +476,7 @@ class Step100ResumeManager:
         return payload if isinstance(payload, dict) else None
 
     def _write_manifest(self) -> None:
+        self.wait_pending_commit()
         if self.manifest is None:
             return
         self.resume_dir.mkdir(parents=True, exist_ok=True)
@@ -465,6 +487,8 @@ class Step100ResumeManager:
         return __import__("hashlib").sha256(serialized.encode("utf-8")).hexdigest()
 
     def prepare(self, *, run_payload: dict[str, Any], resume: bool, reset: bool, extend: bool = False) -> None:
+        # A checkpoint writer left by a killed run may still be finishing.
+        _wait_for_commit_writers(self.resume_dir)
         existing = self._load_manifest()
         if reset and self.resume_dir.exists():
             shutil.rmtree(self.resume_dir)
@@ -577,6 +601,7 @@ class Step100ResumeManager:
         self._write_manifest()
 
     def discard_inflight(self) -> None:
+        self.wait_pending_commit()
         if self.inflight_dir.exists():
             shutil.rmtree(self.inflight_dir)
         self.inflight_dir.mkdir(parents=True, exist_ok=True)
@@ -808,6 +833,22 @@ class Step100ResumeManager:
         if total_rows <= 0:
             _safe_unlink(inflight_year_dir / f"{table_name}.arrow")
 
+    def wait_pending_commit(self) -> None:
+        """Wait for the background checkpoint writer of the previous year, if any."""
+        pending = getattr(self, "_pending_commit", None)
+        if pending is None:
+            return
+        self._pending_commit = None
+        pid, year, err_path, owner = pending
+        if owner != os.getpid():
+            return  # a forked shard: the writer is its parent's child
+        _, status = os.waitpid(pid, 0)
+        code = os.waitstatus_to_exitcode(status)
+        if code != 0:
+            detail = err_path.read_text(encoding="utf-8") if err_path.exists() else ""
+            raise RuntimeError(f"step-100 checkpoint writer for year {year} failed (exit {code}): {detail[-4000:]}")
+        _safe_unlink(err_path)
+
     def commit_year(
         self,
         *,
@@ -818,6 +859,68 @@ class Step100ResumeManager:
         demand_pool: dict[tuple[int, str], float],
         previous_movies_for_links: list[dict[str, Any]],
         evo_stats: dict[str, Any],
+    ) -> None:
+        self.wait_pending_commit()
+        kwargs = dict(year=year, seq_idx=seq_idx, year_tables=year_tables, world=world, demand_pool=demand_pool,
+                      previous_movies_for_links=previous_movies_for_links, evo_stats=evo_stats)
+        if not _async_commit_enabled():
+            self._commit_year_files(**kwargs, graph_flushed=False)
+            return
+        # DATA_SYS_STEP100_ASYNC_COMMIT=1: the parent applies the only part of the
+        # commit that changes state (the graph's year flush, done here first; the
+        # other checkpoint contents do not read graph state), then a forked child
+        # writes the checkpoint from that copy-on-write snapshot while the next
+        # year runs. The files are the same as a synchronous commit's; the next
+        # commit and every manifest write wait for the writer, and a writer left
+        # by a killed run holds commit.lock until it is done.
+        graph = getattr(world, "graph", None)
+        flushed = False
+        if graph is not None and _graph_checkpoint_mode() in {"delta", "live", "light"} and hasattr(graph, "flush_year"):
+            graph.flush_year(int(year))
+            flushed = True
+        self.resume_dir.mkdir(parents=True, exist_ok=True)
+        err_path = self.resume_dir / f"commit_year={int(year)}.err"
+        _safe_unlink(err_path)
+        sys.stdout.flush()
+        sys.stderr.flush()
+        pid = os.fork()
+        if pid == 0:
+            code = 0
+            try:
+                import fcntl
+
+                with open(self.resume_dir / "commit.lock", "a", encoding="utf-8") as lock:
+                    fcntl.flock(lock, fcntl.LOCK_EX)
+                    self._commit_year_files(**kwargs, graph_flushed=flushed)
+            except BaseException:
+                code = 1
+                try:
+                    err_path.write_text(traceback.format_exc(), encoding="utf-8")
+                except Exception:
+                    pass
+            finally:
+                os._exit(code)
+        self._pending_commit = (pid, int(year), err_path, os.getpid())
+        if self.manifest is not None:
+            self._set_committed(year=year, seq_idx=seq_idx)
+
+    def _set_committed(self, *, year: int, seq_idx: int) -> None:
+        self.manifest["status"] = "running"
+        self.manifest["last_completed_year"] = int(year)
+        self.manifest["last_completed_sequence_index"] = int(seq_idx)
+        self.manifest["produced_movie_count"] = int(seq_idx) + 1
+
+    def _commit_year_files(
+        self,
+        *,
+        year: int,
+        seq_idx: int,
+        year_tables: dict[str, list[dict[str, Any]]],
+        world,
+        demand_pool: dict[tuple[int, str], float],
+        previous_movies_for_links: list[dict[str, Any]],
+        evo_stats: dict[str, Any],
+        graph_flushed: bool,
     ) -> None:
         inflight_year_dir = self.inflight_dir / f"year={int(year)}"
         if inflight_year_dir.exists():
@@ -855,10 +958,10 @@ class Step100ResumeManager:
             encoding="utf-8",
         )
         graph = getattr(world, "graph", None)
-        graph_checkpoint_mode = str(os.getenv("DATA_SYS_STEP100_GRAPH_CHECKPOINT_MODE", "full") or "full").strip().lower()
+        graph_checkpoint_mode = _graph_checkpoint_mode()
         live_manifest_tmp = self.checkpoint_dir / "graph_live_manifest.json.tmp"
         if graph is not None and graph_checkpoint_mode in {"delta", "live", "light"}:
-            if hasattr(graph, "flush_year"):
+            if hasattr(graph, "flush_year") and not graph_flushed:
                 graph.flush_year(int(year))
             live_manifest = getattr(graph, "_live_manifest", None)
             if isinstance(live_manifest, dict):
@@ -886,10 +989,7 @@ class Step100ResumeManager:
         shutil.rmtree(self.spool_dir / f"year={int(year)}", ignore_errors=True)
 
         if self.manifest is not None:
-            self.manifest["status"] = "running"
-            self.manifest["last_completed_year"] = int(year)
-            self.manifest["last_completed_sequence_index"] = int(seq_idx)
-            self.manifest["produced_movie_count"] = int(seq_idx) + 1
+            self._set_committed(year=year, seq_idx=seq_idx)
             self._write_manifest()
 
     def _remove_canonical_preloop_outputs(self) -> None:
@@ -898,6 +998,7 @@ class Step100ResumeManager:
             _safe_unlink(self.base_dir / f"{table_name}.csv")
 
     def merge_preloop_outputs(self) -> None:
+        self.wait_pending_commit()
         self._remove_canonical_preloop_outputs()
 
         for table_name in GLOBAL_TABLES:
@@ -922,6 +1023,7 @@ class Step100ResumeManager:
             sink.close()
 
     def build_result_frames(self) -> dict[str, pd.DataFrame]:
+        self.wait_pending_commit()
         result: dict[str, pd.DataFrame] = {}
         for table_name in RESULT_TABLES:
             path = self.base_dir / f"{table_name}.arrow"

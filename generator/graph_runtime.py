@@ -1,6 +1,7 @@
 from __future__ import annotations
 
 import json
+import os
 from array import array
 from collections import defaultdict
 from dataclasses import dataclass, field
@@ -3059,7 +3060,18 @@ class GraphRuntime:
         ]
         target = Path(out_path)
         target.parent.mkdir(parents=True, exist_ok=True)
-        with target.open("w", encoding="utf-8", newline="") as fh:
+        # DATA_SYS_EDGE_CSV_GZIP=1: the same CSV, gzip-compressed (edge_graph.csv.gz).
+        # Nothing in the pipeline reads it back when the graph runtime exists (the
+        # strict JOB export skips extras); it is ~115 GB uncompressed at SF10.
+        gzip_csv = str(os.getenv("DATA_SYS_EDGE_CSV_GZIP", "") or "").strip().lower() in {"1", "true", "yes", "on"}
+        if gzip_csv:
+            import gzip
+
+            handle = gzip.open(target.with_name(target.name + ".gz"), "wt", encoding="utf-8", newline="", compresslevel=1)
+            target.unlink(missing_ok=True)  # the plain copy an earlier step left (normally overwritten here)
+        else:
+            handle = target.open("w", encoding="utf-8", newline="")
+        with handle as fh:
             writer = csv.DictWriter(fh, fieldnames=fields)
             writer.writeheader()
             for edge_type in HOT_EDGE_TYPES | COLD_CP_TYPES | COLD_CC_TYPES:

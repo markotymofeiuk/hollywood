@@ -340,6 +340,12 @@ def latent_similarity_batch(
 # WorldState
 # ============================================================================
 
+# Per-row derived columns _prepare_title_bank_cache adds to the title bank.
+_TITLE_BANK_ROW_COLUMNS = (
+    "_title_clean", "_tagline_clean", "_title_ok_static", "_tagline_ok_static", "_research_ok_static",
+    "_nonresearch_tagline_weight", "_title_word_count", "_title_has_pulp_punct", "_genre_hint_canon",
+)
+
 class WorldState:
     """Persistent state container used by generation, evolution, and post-processing."""
 
@@ -461,6 +467,10 @@ class WorldState:
         self.decision_log_latest_path = str(decision_log_path(self.base_dir))
         self.movie_progress_log_path = str(movie_progress_log_path_for_run(self.base_dir, run_id) if run_id else movie_progress_log_path(self.base_dir))
         self.movie_progress_log_latest_path = str(movie_progress_log_path(self.base_dir))
+        if str(os.getenv("DATA_SYS_SINGLE_RUN_LOGS", "") or "").strip().lower() in {"1", "true", "yes", "on"} and run_id:
+            # One copy of each append-only log; run_pipeline makes the latest name a symlink to it.
+            self.decision_log_latest_path = self.decision_log_path
+            self.movie_progress_log_latest_path = self.movie_progress_log_path
         self.llm_usage_log_path = str(llm_usage_log_path(self.base_dir))
         self.prompt_calibration_log_path = str(prompt_calibration_log_path(self.base_dir))
 
@@ -552,6 +562,14 @@ class WorldState:
         if "genre_hint" not in work.columns:
             work["genre_hint"] = ""
 
+        if all(column in work.columns for column in _TITLE_BANK_ROW_COLUMNS):
+            # Rows of an already prepared bank (step 100 filters the loaded bank to
+            # the year range and prepares it again): the per-row columns are pure
+            # functions of each row's title/tagline/genre_hint, so only the row
+            # index and the lookup structures need rebuilding.
+            self._finish_title_bank_cache(work)
+            return
+
         raw_titles = work["title"].fillna("").astype(str).tolist()
         raw_taglines = work["tagline"].fillna("").astype(str).tolist()
         clean_titles = [sanitize_title(value) for value in raw_titles]
@@ -601,7 +619,10 @@ class WorldState:
         work["_title_word_count"] = title_word_count
         work["_title_has_pulp_punct"] = title_has_pulp_punct
         work["_genre_hint_canon"] = genre_canon
+        self._finish_title_bank_cache(work)
 
+    def _finish_title_bank_cache(self, work: pd.DataFrame) -> None:
+        work["_tb_row_idx"] = np.arange(len(work), dtype=np.int32)
         self.title_bank = work
         self._title_bank_used_mask = np.zeros(len(work), dtype=bool)
         self._title_bank_all_idx = work["_tb_row_idx"].to_numpy(dtype=np.int32, copy=False)

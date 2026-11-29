@@ -7,6 +7,7 @@ Imports all components from the modular split:
 
 No business logic lives here -- only orchestration & I/O.
 """
+import copy
 import pandas as pd
 import numpy as np
 import gc
@@ -100,6 +101,7 @@ from continuation import (
 )
 from continuation_lifecycle import apply_lifecycle_to_world
 from text_polish import looks_like_weak_tagline, looks_like_weak_title, sanitize_tagline, sanitize_title
+import tv_early
 
 YEARLY_SNAPSHOT_ENABLED = bool(SNAPSHOT_CONFIG.get("write_yearly_snapshots", False))
 
@@ -992,6 +994,8 @@ def assemble_movies(world: WorldState, n_movies: int = 5000,
         print(f"  Global setup: episode_cast done ({len(episode_cast)} rows)", flush=True)
         resume_manager.save_globals(global_tables)
 
+    if tv_early.enabled():
+        tv_early.spawn(Path(base_dir))
     print(f"  TV series: {len(global_tables.get('tv_series', pd.DataFrame()))} series, "
           f"{len(global_tables.get('seasons', pd.DataFrame()))} seasons, "
           f"{len(global_tables.get('episodes', pd.DataFrame()))} episodes, "
@@ -2098,6 +2102,28 @@ def assemble_movies(world: WorldState, n_movies: int = 5000,
     def _is_head_record(record: dict[str, Any]) -> bool:
         return bool((record.get("concept") or {}).get("franchise"))
 
+    shard_head = str(os.getenv("DATA_SYS_STEP100_SHARD_HEAD", "") or "").strip().lower() in {"1", "true", "yes", "on"}
+    franchise_objects: dict[int, list[dict[str, Any]]] = {}
+    franchise_touched: set[int] = set()  # franchises a shard changed this year
+    franchise_conflicts = [0]  # changed by two shards in one year (should not happen: grouped)
+
+    def _franchise_list() -> list[dict[str, Any]]:
+        return [f for f in list(getattr(world, "franchises", []) or []) if isinstance(f, dict)]
+
+    if shard_head:
+        def _register_franchise(franchise: Any) -> None:
+            if isinstance(franchise, dict) and franchise.get("franchise_id") is not None:
+                bucket = franchise_objects.setdefault(int(franchise["franchise_id"]), [])
+                if not any(item is franchise for item in bucket):
+                    bucket.append(franchise)
+
+        for record in plan_records:
+            _register_franchise((record.get("concept") or {}).get("franchise"))
+        for franchise in list(getattr(world, "franchises", []) or []):
+            _register_franchise(franchise)
+        for franchise in dict(getattr(world, "movie_franchise_map", {}) or {}).values():
+            _register_franchise(franchise)
+
     def _assemble_shard(part: list[dict[str, Any]], shard: int, shards: int, year: int, reseed: bool) -> dict[str, Any]:
         nonlocal year_buffers, spool_buffered_rows
         recorder = child_setup(world, shard=shard, shards=shards, year=year, reseed=reseed, resume_manager=resume_manager)
@@ -2124,10 +2150,27 @@ def assemble_movies(world: WorldState, n_movies: int = 5000,
 
             profiler = cProfile.Profile()
             profiler.enable()
+        # With DATA_SYS_STEP100_SHARD_HEAD=1 shards advance franchises (installment
+        # counters, first-installment director/companies/cast); report the changed
+        # fields per franchise instead of the whole list (see _merge_shard).
+        franchise_before = (
+            {int(f["franchise_id"]): copy.deepcopy(dict(f)) for f in _franchise_list() if f.get("franchise_id") is not None}
+            if shard_head else {}
+        )
         started = time.perf_counter()
         for record in part:
             _assemble_record(record)
         movies_sec = time.perf_counter() - started
+        franchise_changes: dict[int, dict[str, Any]] = {}
+        for franchise in (_franchise_list() if shard_head else []):
+            if franchise.get("franchise_id") is None:
+                continue
+            fid = int(franchise["franchise_id"])
+            before = franchise_before.get(fid, {})
+            changed = {key: value for key, value in franchise.items() if key not in before or before[key] != value}
+            removed = [key for key in before if key not in franchise]
+            if changed or removed:
+                franchise_changes[fid] = {"set": changed, "removed": removed}
         if profiler is not None:
             profiler.disable()
             os.makedirs(profile_dir, exist_ok=True)
@@ -2159,6 +2202,7 @@ def assemble_movies(world: WorldState, n_movies: int = 5000,
             "bucket": year_bucket[n_bucket:],
             "demand": demand_changes,
             "evo": evo_changes,
+            "franchises": franchise_changes,
             "jsonl_parts": finish_jsonl_parts(),
             "rng": None if reseed else (world.rng.get_state(), world.py_rng.getstate()),
             "movies": len(part),
@@ -2169,7 +2213,12 @@ def assemble_movies(world: WorldState, n_movies: int = 5000,
 
     def _merge_shard(result: dict[str, Any], *, first: bool) -> None:
         nonlocal spool_buffered_rows
-        apply_delta(world, result["delta"], first=first)
+        delta = result["delta"]
+        if shard_head and delta.get("franchises_changed"):
+            # Several shards may change franchises; each shard's whole list would
+            # overwrite the others', so take the per-franchise field changes below.
+            delta = {key: value for key, value in delta.items() if key not in {"franchises_changed", "franchises"}}
+        apply_delta(world, delta, first=first)
         graph = getattr(world, "graph", None)
         if graph is not None and result["graph_calls"]:
             replay_graph_calls(graph, result["graph_calls"])
@@ -2188,6 +2237,16 @@ def assemble_movies(world: WorldState, n_movies: int = 5000,
                 demand_pool[key] = max(0.1, current * (after / base))
         for key, amount in result["evo"].items():
             evo_stats[key] = evo_stats.get(key, 0) + amount
+        for fid, changes in (result.get("franchises") or {}).items():
+            if int(fid) in franchise_touched:
+                franchise_conflicts[0] += 1
+            franchise_touched.add(int(fid))
+            targets = [f for f in _franchise_list() if f.get("franchise_id") is not None and int(f["franchise_id"]) == int(fid)]
+            targets += [f for f in franchise_objects.get(int(fid), ()) if not any(f is t for t in targets)]
+            for franchise in targets:
+                franchise.update(copy.deepcopy(changes["set"]))
+                for key in changes["removed"]:
+                    franchise.pop(key, None)
         merge_jsonl_parts(result["jsonl_parts"])
         if result["rng"] is not None:
             world.rng.set_state(result["rng"][0])
@@ -2207,6 +2266,21 @@ def assemble_movies(world: WorldState, n_movies: int = 5000,
             tail = [record for record in records if not _is_head_record(record)]
             shards = max(1, min(int(workers), len(tail) // min_shard_movies))
             parts = [tail[i::shards] for i in range(shards)] if tail else []
+            if shard_head and parallel_mode == "shard" and len(parts) > 1 and head:
+                # DATA_SYS_STEP100_SHARD_HEAD=1: franchise installments run in the
+                # shards too. A franchise's installments of the year stay together
+                # and in order (each goes to the shard with the fewest movies so
+                # far); every shard runs its movies in sequence order, and the
+                # franchise fields they change are merged back (_merge_shard).
+                groups: dict[int, list[dict[str, Any]]] = {}
+                for record in head:
+                    fid = int(((record.get("concept") or {}).get("franchise") or {}).get("franchise_id", 0) or 0)
+                    groups.setdefault(fid, []).append(record)
+                for fid, group in sorted(groups.items(), key=lambda item: (-len(item[1]), item[0])):
+                    target = min(range(len(parts)), key=lambda i: (len(parts[i]), i))
+                    parts[target].extend(group)
+                parts = [sorted(part, key=lambda record: int(record.get("seq_idx", 0))) for part in parts]
+                head = []
         started = time.perf_counter()
         for record in head:
             _assemble_record(record)
@@ -2231,6 +2305,7 @@ def assemble_movies(world: WorldState, n_movies: int = 5000,
         results = fork_map(tasks)
         shards_sec = time.perf_counter() - started
         started = time.perf_counter()
+        franchise_touched.clear()
         for shard, result in enumerate(results):
             _merge_shard(result, first=(shard == 0))
         if shared_demand["array"] is not None:
@@ -2248,7 +2323,8 @@ def assemble_movies(world: WorldState, n_movies: int = 5000,
             f"  [Parallel] Year {year}: head {len(head)} movies {head_sec:.1f}s; "
             f"{sum(len(part) for part in parts)} movies in {len(parts)} shards {shards_sec:.1f}s "
             f"(slowest shard {slowest:.1f}s movies, capture {capture_max:.1f}s, delta {delta_max:.1f}s); "
-            f"merge {merge_sec:.1f}s",
+            f"merge {merge_sec:.1f}s"
+            + (f"; franchises changed {len(franchise_touched)}, conflicts {franchise_conflicts[0]}" if shard_head else ""),
             flush=True,
         )
 
@@ -3062,6 +3138,13 @@ def main(base_dir: str = None, n_movies: int = None,
 if __name__ == "__main__":
     import argparse
     from model_defaults import model_for_role
+
+    # DATA_SYS_STEP100_LLM_RPM / _TPM: step 100's own per-key rate limits, so it
+    # can share the keys with the early TV run (tv_early.py); unset = unchanged.
+    for _limit in ("RPM", "TPM"):
+        _override = os.getenv(f"DATA_SYS_STEP100_LLM_{_limit}")
+        if _override:
+            os.environ[f"DATA_SYS_LLM_{_limit}"] = _override
 
     parser = argparse.ArgumentParser(description="Generate Mirage movies and relational tables.")
     parser.add_argument("--base_dir", default=None, help="Directory containing entities/ and graph/")

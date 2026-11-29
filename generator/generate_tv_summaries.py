@@ -806,6 +806,10 @@ def main():
     # Load .env
     base_dir = Path(args.base_dir).resolve()
     load_dotenv(BASE_DIR.parent / ".env")
+    import tv_early
+
+    if tv_early.enabled():  # DATA_SYS_TV_EARLY=1: summaries made during step 100, if their inputs match
+        tv_early.adopt(base_dir)
     llm = get_llm_client() if not args.dry_run else None
 
     tracker = TokenTracker()
