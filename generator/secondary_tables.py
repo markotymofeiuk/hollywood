@@ -1645,6 +1645,10 @@ def generate_tv_series(persons_df, companies_df, rng,
     company_ids = []
     if companies_df is not None and len(companies_df) > 0:
         company_ids = companies_df["company_id"].astype(int).tolist()
+    # rng.choice(list) converts the whole list to an array on every call (O(n) per
+    # draw: ~1 h per run at SF10 for the per-episode writer draw). Drawing from the
+    # same values as a prebuilt int64 array consumes the RNG identically.
+    company_ids_arr = np.asarray(company_ids, dtype=np.int64)
 
     genres = list(GENRE_WEIGHTS.keys())
     genre_probs = np.array([GENRE_WEIGHTS[g] for g in genres], dtype=float)
@@ -1686,7 +1690,7 @@ def generate_tv_series(persons_df, companies_df, rng,
         network = str(rng.choice(tv_cfg.get("network_names", _NETWORK_NAMES)))
         network_company_id = None
         if company_ids and rng.random() < _coerce_float(tv_cfg.get("network_company_probability", 0.40), 0.40, lo=0.0, hi=1.0):
-            network_company_id = int(rng.choice(company_ids))
+            network_company_id = int(rng.choice(company_ids_arr))
 
         # Creator
         creator_id = int(director_ids_arr[int(rng.randint(0, len(director_ids_arr)))]) if len(director_ids_arr) else None
@@ -1883,7 +1887,7 @@ def generate_tv_series(persons_df, companies_df, rng,
                     ))
 
                 # A1: writer_person_id rotates through director pool
-                ep_writer_id = int(rng.choice(director_ids)) if director_ids else None
+                ep_writer_id = int(rng.choice(director_ids_arr)) if director_ids else None
 
                 episode_rows.append({
                     "episode_id": episode_id_counter,
