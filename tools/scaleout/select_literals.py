@@ -17,10 +17,16 @@ script for that step is not public, so this is a reconstruction:
 - DuckDB estimate: EXPLAIN (FORMAT JSON), first node below aggregate/projection
   nodes, its "Estimated Cardinality"; actual from executing the COUNT(*).
 - q-error = max(act/est, est/act) with both floored at 1.
-- Choose the candidate with the largest min(log10 q-error PG, log10 q-error
-  DuckDB); ties broken by similarity to the source literals, then fewer
-  changed slots, then the miner's rank. Candidates whose engines disagree on
-  the count, that fail, or that return zero rows are never chosen.
+- --rule rank-sum (default): within each query, rank the eligible
+  candidates by log10 q-error separately per engine (percentile ranks,
+  ties averaged) and choose the largest sum, so both engines weigh equally
+  whatever their error scales. --rule min: largest min(log10 q-error PG,
+  log10 q-error DuckDB). --rule sum: largest sum of the two logs.
+  Ties broken by similarity to the source literals, then fewer changed
+  slots, then the miner's rank. Candidates whose engines disagree on the
+  count, that fail, or that return zero rows are never chosen.
+- --reselect <audit.csv>: choose again from an earlier run's measurements
+  (no database work), e.g. to switch rules.
 
 Writes <out-dir>/<workload>/<query>.sql and <out-dir>/<workload>_selection_audit.csv.
 """
@@ -88,6 +94,40 @@ def duckdb_explain(con: duckdb.DuckDBPyConnection, sql: str) -> tuple[float, flo
     return actual, estimate
 
 
+def _log_qerrors(rec: dict[str, Any]) -> tuple[float, float]:
+    return math.log10(max(1.0, float(rec["pg_qerror"]))), math.log10(max(1.0, float(rec["duckdb_qerror"])))
+
+
+def _percentile_ranks(values: list[float]) -> list[float]:
+    """Rank / n with ties averaged (as pandas rank(pct=True))."""
+    order = sorted(range(len(values)), key=lambda i: values[i])
+    ranks = [0.0] * len(values)
+    i = 0
+    while i < len(order):
+        j = i
+        while j + 1 < len(order) and values[order[j + 1]] == values[order[i]]:
+            j += 1
+        for k in range(i, j + 1):
+            ranks[order[k]] = (i + j + 2) / 2.0 / len(values)
+        i = j + 1
+    return ranks
+
+
+def score_candidates(eligible: list[dict[str, Any]], rule: str) -> None:
+    """Set rec["score"] for one query's eligible candidates (higher = chosen)."""
+    logs = [_log_qerrors(rec) for rec in eligible]
+    if rule == "min":
+        scores = [min(pg, dk) for pg, dk in logs]
+    elif rule == "sum":
+        scores = [pg + dk for pg, dk in logs]
+    else:
+        pg_ranks = _percentile_ranks([pg for pg, _ in logs])
+        dk_ranks = _percentile_ranks([dk for _, dk in logs])
+        scores = [a + b for a, b in zip(pg_ranks, dk_ranks)]
+    for rec, score in zip(eligible, scores):
+        rec["score"] = score
+
+
 def main() -> None:
     ap = argparse.ArgumentParser(description=__doc__.split("\n\n")[0])
     ap.add_argument("--candidates", required=True)
@@ -98,15 +138,23 @@ def main() -> None:
     ap.add_argument("--pg-user", default="postgres")
     ap.add_argument("--timeout-sec", type=int, default=600)
     ap.add_argument("--out-dir", required=True)
+    ap.add_argument("--rule", choices=["rank-sum", "min", "sum"], default="rank-sum")
+    ap.add_argument("--reselect", default=None, help="Earlier *_selection_audit.csv: choose again without measuring.")
     args = ap.parse_args()
 
-    rows = list(csv.DictReader(open(args.candidates, encoding="utf-8")))
-    con = duckdb.connect(args.duckdb, read_only=True)
     out_dir = Path(args.out_dir)
     (out_dir / args.workload).mkdir(parents=True, exist_ok=True)
-
     audit: list[dict[str, Any]] = []
     by_query: dict[str, list[dict[str, Any]]] = {}
+    if args.reselect:
+        for rec in csv.DictReader(open(args.reselect, encoding="utf-8")):
+            rec["chosen"] = ""
+            by_query.setdefault(rec["query_id"], []).append(rec)
+            audit.append(rec)
+        rows = []
+    else:
+        rows = list(csv.DictReader(open(args.candidates, encoding="utf-8")))
+    con = duckdb.connect(args.duckdb, read_only=True) if rows else None
     for row in rows:
         if row.get("error") or row.get("structure_guard_passed") != "True":
             continue
@@ -134,6 +182,7 @@ def main() -> None:
         if not eligible:
             print(f"{query_id}: no eligible candidate", flush=True)
             continue
+        score_candidates(eligible, args.rule)
         best = max(eligible, key=lambda r: (r["score"], float(r["similarity"]), -int(r["changed_slots"]), -int(r["rank"])))
         best["chosen"] = True
         chosen_ids.add(query_id)
@@ -149,7 +198,7 @@ def main() -> None:
         writer.writeheader()
         for rec in audit:
             writer.writerow({k: rec.get(k, "") for k in fields})
-    print(f"{args.workload}: chose {len(chosen_ids)} of {len(by_query)} queries with candidates")
+    print(f"{args.workload}: chose {len(chosen_ids)} of {len(by_query)} queries with candidates (rule {args.rule})")
 
 
 if __name__ == "__main__":
