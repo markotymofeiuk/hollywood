@@ -2109,7 +2109,8 @@ def run_benchmark(args: argparse.Namespace) -> dict[str, Any]:
         user=args.pg_user,
         persistent=bool(args.persistent_pg),
     )
-    runner.analyze()
+    if not args.skip_analyze:
+        runner.analyze()
     if args.duckdb_agree:
         import duckdb
 
@@ -2397,6 +2398,12 @@ def build_parser() -> argparse.ArgumentParser:
     )
     parser.add_argument("--pg-agree-timeout-ms", type=int, default=60_000)
     parser.add_argument("--duckdb-count-timeout-sec", type=int, default=900)
+    parser.add_argument(
+        "--skip-analyze",
+        action="store_true",
+        help="Do not run ANALYZE at start: keep the database's current statistics, e.g. when re-mining part of a "
+        "workload whose other chunks were selected under these statistics.",
+    )
     parser.add_argument("--duckdb-threads", type=int, default=0, help="Threads for the --duckdb-agree connection (0 = DuckDB default).")
     parser.add_argument("--duckdb-memory-limit", default="", help="memory_limit for the --duckdb-agree connection, e.g. 2GB.")
     parser.add_argument(
