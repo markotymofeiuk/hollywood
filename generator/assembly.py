@@ -150,6 +150,12 @@ def _to_str_ndarray(values: Any) -> np.ndarray:
     if arr.ndim == 0:
         arr = arr.reshape(1)
     flat = arr.reshape(-1)
+    # Fast path (same result): when every non-missing value is a str, the loop below
+    # maps missing values (pd.isna) to "" and keeps the strings. infer_dtype checks the
+    # value types in C; anything else (numbers, lists, ...) takes the loop.
+    if flat.size and pd.api.types.infer_dtype(flat, skipna=True) in ("string", "empty"):
+        missing = pd.isna(flat)
+        return np.where(missing, "", flat).astype(str).reshape(arr.shape)
     normalized: list[str] = []
     for value in flat:
         try:
@@ -160,6 +166,21 @@ def _to_str_ndarray(values: Any) -> np.ndarray:
             pass
         normalized.append(str(value))
     return np.asarray(normalized, dtype=str).reshape(arr.shape)
+
+def _str_unique_inverse(values: Any) -> tuple[np.ndarray, np.ndarray]:
+    """(distinct values, index of each element's value) of _to_str_ndarray(values)."""
+    arr = _to_str_ndarray(values).reshape(-1)
+    uniq, inv = np.unique(arr, return_inverse=True)
+    return uniq, inv.reshape(-1)
+
+
+def _contains_mask(uniq_inv: tuple[np.ndarray, np.ndarray], needle: str) -> np.ndarray:
+    """np.char.find(arr, needle) >= 0 for the array behind uniq_inv: the test depends only on
+    each element's value, so it runs once per distinct value (pools repeat a few hundred
+    distinct genre/style/market strings across up to millions of people)."""
+    uniq, inv = uniq_inv
+    return (np.char.find(uniq, needle) >= 0)[inv]
+
 
 _MAJOR_HUBS = {
     "USA", "UK", "China", "India", "Japan", "France", "Germany",
@@ -1463,6 +1484,11 @@ class CastYearCache:
     avoid_genre_cache: dict[str, np.ndarray] = field(default_factory=dict)
     # ";".join(sorted(tags)) per actor, built once per year instead of per concept.
     actor_style_joined: np.ndarray | None = None
+    # Distinct-value decompositions (see _contains_mask), built on first use per year.
+    ga_uniq_inv: tuple[np.ndarray, np.ndarray] | None = None
+    style_tagged_uniq_inv: tuple[np.ndarray, np.ndarray] | None = None
+    style_hint_cache: dict[str, np.ndarray] = field(default_factory=dict)
+    market_uniq_inv: tuple[np.ndarray, np.ndarray] | None = None
 
 
 @dataclass(slots=True)
@@ -1478,6 +1504,7 @@ class CrewYearPool:
     genre_band_cache: dict[str, np.ndarray] = field(default_factory=dict)
     # _to_str_ndarray(genre_affinity_lower), converted once per pool instead of once per genre.
     genre_affinity_str: np.ndarray | None = None
+    genre_affinity_uniq_inv: tuple[np.ndarray, np.ndarray] | None = None
 
 
 @dataclass(slots=True)
@@ -1796,9 +1823,9 @@ def _crew_genre_match_mask(pool: CrewYearPool, genre: str) -> np.ndarray:
     cached = pool.genre_match_cache.get(genre_key)
     if cached is not None:
         return cached
-    if pool.genre_affinity_str is None:
-        pool.genre_affinity_str = _to_str_ndarray(pool.genre_affinity_lower)
-    mask = np.char.find(pool.genre_affinity_str, genre_key) >= 0
+    if getattr(pool, "genre_affinity_uniq_inv", None) is None:
+        pool.genre_affinity_uniq_inv = _str_unique_inverse(pool.genre_affinity_lower)
+    mask = _contains_mask(pool.genre_affinity_uniq_inv, genre_key)
     pool.genre_match_cache[genre_key] = mask
     return mask
 
@@ -1995,7 +2022,9 @@ def _actor_genre_match(cache: CastYearCache, genre_lower: str) -> np.ndarray:
     if not key or cache.ga_lower is None:
         cached = np.zeros(len(cache.pids), dtype=bool)
     else:
-        cached = np.char.find(_to_str_ndarray(cache.ga_lower), key) >= 0
+        if getattr(cache, "ga_uniq_inv", None) is None:
+            cache.ga_uniq_inv = _str_unique_inverse(cache.ga_lower)
+        cached = _contains_mask(cache.ga_uniq_inv, key)
     cache.genre_match_cache[key] = cached
     return cached
 
@@ -2008,13 +2037,18 @@ def _actor_style_match(cache: CastYearCache, hints: Iterable[str]) -> np.ndarray
     if not key or cache.st_lower is None:
         cached = np.zeros(len(cache.pids), dtype=bool)
     else:
-        tagged = np.char.add(
-            np.char.add(";", np.char.replace(_to_str_ndarray(cache.st_lower), ",", ";")),
-            ";",
-        )
+        # Per hint: ";" + tags with "," -> ";" + ";" contains ";hint;". The tagged strings
+        # and each hint's mask are built once per year (hint tuples rarely repeat).
+        if getattr(cache, "style_tagged_uniq_inv", None) is None:
+            uniq, inv = _str_unique_inverse(cache.st_lower)
+            cache.style_tagged_uniq_inv = (np.char.add(np.char.add(";", np.char.replace(uniq, ",", ";")), ";"), inv)
         cached = np.zeros(len(cache.pids), dtype=bool)
         for hint in key:
-            cached |= np.char.find(tagged, f";{hint};") >= 0
+            hint_mask = cache.style_hint_cache.get(hint)
+            if hint_mask is None:
+                hint_mask = _contains_mask(cache.style_tagged_uniq_inv, f";{hint};")
+                cache.style_hint_cache[hint] = hint_mask
+            cached |= hint_mask
     cache.style_match_cache[key] = cached
     return cached
 
@@ -2027,10 +2061,25 @@ def _actor_market_match(cache: CastYearCache, target_market: str) -> np.ndarray:
     if not key or cache.market_fit_lower is None:
         cached = np.zeros(len(cache.pids), dtype=bool)
     else:
-        mf = _to_str_ndarray(cache.market_fit_lower)
-        cached = (np.char.find(mf, "global") >= 0) | (np.char.find(mf, key) >= 0)
+        if getattr(cache, "market_uniq_inv", None) is None:
+            cache.market_uniq_inv = _str_unique_inverse(cache.market_fit_lower)
+        cached = _contains_mask(cache.market_uniq_inv, "global") | _contains_mask(cache.market_uniq_inv, key)
     cache.market_match_cache[key] = cached
     return cached
+
+
+def _latent_avoid_genre_index(world: WorldState) -> dict[str, np.ndarray]:
+    """genre -> sorted int64 ids of the people whose latent avoid-genres contain it
+    (inverse of world._latent_avoid_genres, which is fixed once latents are loaded)."""
+    index = getattr(world, "_latent_avoid_genre_index_cache", None)
+    if index is None:
+        lists: dict[str, list[int]] = defaultdict(list)
+        for pid, genres in (getattr(world, "_latent_avoid_genres", None) or {}).items():
+            for genre in genres:
+                lists[genre].append(int(pid))
+        index = {genre: np.unique(np.asarray(pids, dtype=np.int64)) for genre, pids in lists.items()}
+        world._latent_avoid_genre_index_cache = index
+    return index
 
 
 def _actor_avoid_genre_match(world: WorldState, cache: CastYearCache, genre: str) -> np.ndarray:
@@ -2042,11 +2091,12 @@ def _actor_avoid_genre_match(world: WorldState, cache: CastYearCache, genre: str
     if not sparse_avoid:
         cached = np.zeros(len(cache.pids), dtype=bool)
     else:
-        cached = np.fromiter(
-            (key in sparse_avoid.get(int(pid), set()) for pid in cache.pids),
-            dtype=bool,
-            count=len(cache.pids),
-        )
+        # key in sparse_avoid[pid]  <=>  pid in the genre's avoider set (static latents).
+        avoiders = _latent_avoid_genre_index(world).get(key)
+        if avoiders is None:
+            cached = np.zeros(len(cache.pids), dtype=bool)
+        else:
+            cached = np.isin(np.asarray(cache.pids).astype(np.int64, copy=False), avoiders)
     cache.avoid_genre_cache[key] = cached
     return cached
 

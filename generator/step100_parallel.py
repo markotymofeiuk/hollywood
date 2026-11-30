@@ -214,6 +214,7 @@ CACHE_STATIC_ATTRS = (
     "_keyword_exact_topic_cache",
     "_keyword_id_by_text_cache",
     "_keyword_view",
+    "_latent_avoid_genre_index_cache",
     "_pid_to_career_stage",
     "_pid_to_gender",
     "_slot_archetype_candidates_cache",
