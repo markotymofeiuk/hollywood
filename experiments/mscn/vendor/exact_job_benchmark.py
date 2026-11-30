@@ -32,6 +32,8 @@ DUCKDB_AGREE = None
 # the candidate as before). Postgres still runs the EXISTS probes and estimates.
 # Some JOB-Complex counts take Postgres many hours (one ran 17.6 h at 200K).
 COUNT_ENGINE = "postgres"
+# Engine for the "has any row" probes of the literal search (see has_rows).
+EXISTS_ENGINE = "postgres"
 PG_AGREE_TIMEOUT_MS = 60_000
 DUCKDB_COUNT_TIMEOUT_SEC = 900
 COUNT_STATS: dict[str, int] = {"pg_agree_ok": 0, "pg_agree_timeout": 0}
@@ -636,6 +638,33 @@ def duckdb_exact_count(sql: str) -> int:
         return int(DUCKDB_AGREE.execute(normalize_sql_for_duckdb(strip_to_count(sql))).fetchone()[0])
     except Exception as exc:
         raise RuntimeError(f"duckdb count failed: {str(exc).splitlines()[0][:200]}") from exc
+    finally:
+        timer.cancel()
+
+
+def has_rows(runner: "PostgresRunner", sql: str) -> int:
+    """1 if sql returns any row, else 0 (the literal search's state probe).
+
+    postgres (default): SELECT 1 ... LIMIT 1 under the mining statement timeout
+    (8 s); a timeout raises, and the search treats the state as failed.
+    duckdb (--exists-engine duckdb): the same probe on the --duckdb-agree file,
+    bounded by --duckdb-count-timeout-sec. At SF1 some JOB-Complex probes need
+    ~60 s in Postgres and <1 s in DuckDB, so with the Postgres probe every state
+    of those queries timed out and the search found nothing. Final queries are
+    still checked against Postgres in stage 2 (select_literals.py).
+    """
+    if EXISTS_ENGINE != "duckdb":
+        return runner.scalar_int(with_statement_timeout(strip_to_exists(sql)))
+    if DUCKDB_AGREE is None:
+        raise RuntimeError("--exists-engine duckdb needs --duckdb-agree <file>")
+    import threading
+
+    timer = threading.Timer(DUCKDB_COUNT_TIMEOUT_SEC, DUCKDB_AGREE.interrupt)
+    timer.start()
+    try:
+        return 1 if DUCKDB_AGREE.execute(normalize_sql_for_duckdb(strip_to_exists(sql))).fetchone() is not None else 0
+    except Exception as exc:
+        raise RuntimeError(f"duckdb exists failed: {str(exc).splitlines()[0][:200]}") from exc
     finally:
         timer.cancel()
 
@@ -1364,8 +1393,8 @@ def evaluate_state(
         return cached
     sql = render_sql(query_sql, slots, state)
     try:
-        has_rows = runner.scalar_int(with_statement_timeout(strip_to_exists(sql)))
-        if has_rows:
+        has_rows_flag = has_rows(runner, sql)
+        if has_rows_flag:
             actual = exact_count(runner, sql)
         else:
             actual = 0
@@ -1405,7 +1434,7 @@ def evaluate_relaxed_support(
     }
     sql = render_sql(query_sql, slots, state, slot_overrides=overrides or None)
     try:
-        actual = runner.scalar_int(with_statement_timeout(strip_to_exists(sql)))
+        actual = has_rows(runner, sql)
         result = (actual, None)
     except Exception as exc:
         result = (0, str(exc).splitlines()[0][:240])
@@ -1656,7 +1685,7 @@ def beam_search_query(
             slot_overrides={slot.index: "TRUE" for slot in slots},
         )
         try:
-            relaxed_count = runner.scalar_int(with_statement_timeout(strip_to_exists(relaxed_all_sql)))
+            relaxed_count = has_rows(runner, relaxed_all_sql)
         except Exception:
             relaxed_count = 0
         if relaxed_count == 0:
@@ -2122,8 +2151,9 @@ def run_benchmark(args: argparse.Namespace) -> dict[str, Any]:
             DUCKDB_AGREE.execute(f"SET threads TO {int(args.duckdb_threads)}")
         if args.duckdb_memory_limit:
             DUCKDB_AGREE.execute(f"SET memory_limit = '{args.duckdb_memory_limit}'")
-    global COUNT_ENGINE, PG_AGREE_TIMEOUT_MS, DUCKDB_COUNT_TIMEOUT_SEC
+    global COUNT_ENGINE, PG_AGREE_TIMEOUT_MS, DUCKDB_COUNT_TIMEOUT_SEC, EXISTS_ENGINE
     COUNT_ENGINE = str(args.count_engine)
+    EXISTS_ENGINE = str(args.exists_engine)
     PG_AGREE_TIMEOUT_MS = int(args.pg_agree_timeout_ms)
     DUCKDB_COUNT_TIMEOUT_SEC = int(args.duckdb_count_timeout_sec)
     if COUNT_ENGINE == "duckdb" and DUCKDB_AGREE is None:
@@ -2397,6 +2427,12 @@ def build_parser() -> argparse.ArgumentParser:
         "against Postgres when Postgres finishes within --pg-agree-timeout-ms.",
     )
     parser.add_argument("--pg-agree-timeout-ms", type=int, default=60_000)
+    parser.add_argument(
+        "--exists-engine",
+        choices=["postgres", "duckdb"],
+        default="postgres",
+        help="Engine for the search's has-any-row probes (duckdb needs --duckdb-agree; see has_rows).",
+    )
     parser.add_argument("--duckdb-count-timeout-sec", type=int, default=900)
     parser.add_argument(
         "--skip-analyze",
