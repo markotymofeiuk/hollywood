@@ -430,12 +430,15 @@ _OUTPUT_ESTIMATES_LOCK = threading.Lock()
 
 
 def _estimate_request_tokens(prompt: str, max_tokens: int) -> int:
-    """Prompt tokens (chars/3.2, conservative) + running mean output for this prompt kind."""
+    """Prompt tokens (chars / DATA_SYS_LLM_CHARS_PER_TOKEN, default 3.2: conservative) +
+    running mean output for this prompt kind. Only paces requests; prompts are unchanged.
+    (SF10 step 70 on DeepSeek V4 Flash: ~4.1 chars per billed input token.)"""
     kind = _prompt_kind(prompt)
     with _OUTPUT_ESTIMATES_LOCK:
         total, n = _OUTPUT_ESTIMATES.get(kind, (0, 0))
     expected_out = (total / n) if n >= 3 else min(int(max_tokens or 4096), 4096)
-    return int(len(prompt) / 3.2) + int(expected_out)
+    chars_per_token = _env_float("DATA_SYS_LLM_CHARS_PER_TOKEN", 3.2, minimum=1.0)
+    return int(len(prompt) / chars_per_token) + int(expected_out)
 
 
 def _record_output_tokens(prompt: str, output_tokens: int) -> None:
