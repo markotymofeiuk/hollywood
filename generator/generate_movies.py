@@ -206,6 +206,22 @@ def _apply_company_links_to_world(world: WorldState, company_links: pd.DataFrame
         world._merge_families.setdefault(int(cid), set()).update(int(item) for item in related)
 
 
+def _warm_shard_static_caches(world) -> None:
+    """Build static caches in the parent before shards fork, so each shard inherits them.
+
+    With franchise heads sharded the parent assembles no movie, so lazily built
+    static caches were rebuilt by every shard in every year. The character-name
+    bank cache sanitizes the whole bank (1.8M names at SF1, 18M at SF10): ~30% of
+    shard time at SF1. Pure functions of the bank (no RNG), so building them here
+    instead of in the shard changes nothing but time and memory.
+    """
+    from assembly import _character_name_bank_cache, _character_name_pool_indices
+
+    cache = _character_name_bank_cache(world)
+    if int(cache.get("size", 0)) > 0 and "archetype_index" not in cache:
+        _character_name_pool_indices(world, cache, "", "", "")  # builds the archetype/gender index maps
+
+
 def _scaled_tv_series_target(n_movies: int, world: WorldState | None = None) -> int:
     """V17: Dynamic TV series count based on movie count.
 
@@ -2297,6 +2313,8 @@ def assemble_movies(world: WorldState, n_movies: int = 5000,
             keys = sorted({(year, str((record.get("concept") or {}).get("genre", ""))) for part in parts for record in part})
             shared_demand["slots"] = {key: i for i, key in enumerate(keys)}
             shared_demand["array"] = shared_float_array([float(demand_pool.get(key, 1.0)) for key in keys])
+        if reseed:
+            _warm_shard_static_caches(world)
         tasks = [
             (lambda part=part, shard=shard: _assemble_shard(part, shard, len(parts), year, reseed))
             for shard, part in enumerate(parts)
