@@ -174,6 +174,24 @@ def _str_unique_inverse(values: Any) -> tuple[np.ndarray, np.ndarray]:
     return uniq, inv.reshape(-1)
 
 
+def _style_tagged_uniq_inv(st_lower: Any) -> tuple[np.ndarray, np.ndarray]:
+    """Distinct ";" + tags (with "," -> ";") + ";" strings, for ";hint;" containment tests."""
+    uniq, inv = _str_unique_inverse(st_lower)
+    return np.char.add(np.char.add(";", np.char.replace(uniq, ",", ";")), ";"), inv
+
+
+def warm_cast_text_decompositions(cache: Any) -> None:
+    """Build a CastYearCache's distinct-value decompositions now (the parent calls this before
+    forking shards, which would otherwise each build them on first use). They are pure
+    functions of arrays fixed when the cache is built, so only the time changes."""
+    if cache.ga_lower is not None and getattr(cache, "ga_uniq_inv", None) is None:
+        cache.ga_uniq_inv = _str_unique_inverse(cache.ga_lower)
+    if cache.st_lower is not None and getattr(cache, "style_tagged_uniq_inv", None) is None:
+        cache.style_tagged_uniq_inv = _style_tagged_uniq_inv(cache.st_lower)
+    if cache.market_fit_lower is not None and getattr(cache, "market_uniq_inv", None) is None:
+        cache.market_uniq_inv = _str_unique_inverse(cache.market_fit_lower)
+
+
 def _contains_mask(uniq_inv: tuple[np.ndarray, np.ndarray], needle: str) -> np.ndarray:
     """np.char.find(arr, needle) >= 0 for the array behind uniq_inv: the test depends only on
     each element's value, so it runs once per distinct value (pools repeat a few hundred
@@ -1931,7 +1949,15 @@ def _director_edge_arrays(world: WorldState, director_id: int, pids: np.ndarray,
 
     pref = np.ones(len(pids), dtype=float)
     if pref_map:
-        arr = np.array([pref_map.get(int(pid), -1.0) for pid in pids], dtype=float)
+        # Same as [pref_map.get(int(pid), -1.0) for pid in pids], vectorised: look each
+        # candidate up in the director's (few) sorted preference ids.
+        keys = np.fromiter(pref_map.keys(), dtype=np.int64, count=len(pref_map))
+        vals = np.fromiter(pref_map.values(), dtype=float, count=len(pref_map))
+        order = np.argsort(keys, kind="stable")
+        keys, vals = keys[order], vals[order]
+        pid_arr = np.asarray(pids).astype(np.int64, copy=False)
+        pos = np.minimum(np.searchsorted(keys, pid_arr), len(keys) - 1)
+        arr = np.where(keys[pos] == pid_arr, vals[pos], -1.0)
         mask = arr >= 0.0
         arr = np.clip(arr, 0.0, 1.0)
         pref[mask] = 1.0 + 9.0 * arr[mask]
@@ -2040,8 +2066,7 @@ def _actor_style_match(cache: CastYearCache, hints: Iterable[str]) -> np.ndarray
         # Per hint: ";" + tags with "," -> ";" + ";" contains ";hint;". The tagged strings
         # and each hint's mask are built once per year (hint tuples rarely repeat).
         if getattr(cache, "style_tagged_uniq_inv", None) is None:
-            uniq, inv = _str_unique_inverse(cache.st_lower)
-            cache.style_tagged_uniq_inv = (np.char.add(np.char.add(";", np.char.replace(uniq, ",", ";")), ";"), inv)
+            cache.style_tagged_uniq_inv = _style_tagged_uniq_inv(cache.st_lower)
         cached = np.zeros(len(cache.pids), dtype=bool)
         for hint in key:
             hint_mask = cache.style_hint_cache.get(hint)

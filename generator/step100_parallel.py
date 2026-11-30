@@ -782,6 +782,11 @@ def share_year_usage(world: Any, year: int) -> list[str]:
 
     shared: list[str] = []
     selection = assembly._get_selection_year_state(world, int(year))
+    try:
+        assembly.warm_cast_text_decompositions(selection.actor_cache)
+        shared.append("actors.text_decompositions")
+    except Exception:
+        pass
     for name in ("film_count", "recent_window", "yearly_workload", "unused_flags"):
         value = getattr(selection, name, None)
         if isinstance(value, np.ndarray):
