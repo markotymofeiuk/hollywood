@@ -2174,10 +2174,43 @@ def assemble_movies(world: WorldState, n_movies: int = 5000,
             {int(f["franchise_id"]): copy.deepcopy(dict(f)) for f in _franchise_list() if f.get("franchise_id") is not None}
             if shard_head else {}
         )
+        # DATA_SYS_STEP100_MEMTRACE=<dir>: where each shard's own memory goes
+        # (tracemalloc from the fork on, plus private dirty pages); diagnostics only.
+        memtrace_dir = str(os.getenv("DATA_SYS_STEP100_MEMTRACE", "") or "").strip()
+        if memtrace_dir:
+            import tracemalloc
+
+            def _private_dirty_gb() -> float:
+                try:
+                    with open("/proc/self/smaps_rollup", encoding="utf-8") as handle:
+                        for line in handle:
+                            if line.startswith("Private_Dirty:"):
+                                return int(line.split()[1]) / 1048576.0
+                except OSError:
+                    pass
+                return float("nan")
+
+            memtrace_start = _private_dirty_gb()
+            tracemalloc.start(1)
         started = time.perf_counter()
         for record in part:
             _assemble_record(record)
         movies_sec = time.perf_counter() - started
+        if memtrace_dir:
+            snapshot = tracemalloc.take_snapshot()
+            traced, peak = tracemalloc.get_traced_memory()
+            tracemalloc.stop()
+            lines = [
+                f"year {int(year)} shard {int(shard)}/{int(shards)}: {len(part)} movies {movies_sec:.0f}s",
+                f"private dirty {memtrace_start:.2f} GB at start, {_private_dirty_gb():.2f} GB after the movies",
+                f"traced live {traced / 1e9:.2f} GB, peak {peak / 1e9:.2f} GB",
+            ]
+            for stat in snapshot.statistics("lineno")[:40]:
+                frame = stat.traceback[0]
+                lines.append(f"{stat.size / 1e6:10.1f} MB {stat.count:9d} blocks  {frame.filename.rsplit('/', 1)[-1]}:{frame.lineno}")
+            os.makedirs(memtrace_dir, exist_ok=True)
+            with open(os.path.join(memtrace_dir, f"year{int(year)}_shard{int(shard):02d}.txt"), "w", encoding="utf-8") as handle:
+                handle.write("\n".join(lines) + "\n")
         franchise_changes: dict[int, dict[str, Any]] = {}
         for franchise in (_franchise_list() if shard_head else []):
             if franchise.get("franchise_id") is None:
@@ -2316,6 +2349,15 @@ def assemble_movies(world: WorldState, n_movies: int = 5000,
             shared_demand["array"] = shared_float_array([float(demand_pool.get(key, 1.0)) for key in keys])
         if reseed:
             _warm_shard_static_caches(world)
+            # DATA_SYS_STEP100_WARM_CREW=0 leaves the crew pools to each shard (as before).
+            if str(os.getenv("DATA_SYS_STEP100_WARM_CREW", "1") or "1").strip().lower() not in {"0", "false", "no", "off"}:
+                from assembly import warm_crew_year_pools
+
+                warm_crew_year_pools(
+                    world,
+                    year,
+                    (str((record.get("concept") or {}).get("genre", "Drama")) for part in parts for record in part),
+                )
         tasks = [
             (lambda part=part, shard=shard: _assemble_shard(part, shard, len(parts), year, reseed))
             for shard, part in enumerate(parts)

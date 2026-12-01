@@ -1867,6 +1867,26 @@ def _crew_genre_weights(pool: CrewYearPool, genre: str) -> np.ndarray:
     return weights
 
 
+def warm_crew_year_pools(world: WorldState, year: int, genres: Iterable[str]) -> int:
+    """Build the year's crew pools and their per-genre match masks and weights in the
+    parent before shards fork, so the shards share one copy instead of each building
+    its own (per-shard pid maps, lowered genre strings and weight copies: ~1.2 GB a
+    shard at SF1, ~10x at SF10). Pure functions of the pool frames (no RNG), so this
+    changes nothing but time and memory. Candidate bands are left to the shards
+    (they draw from world.rng), and so is the actor fallback pool (only used when a
+    role has no pool). Returns the number of pools built or found."""
+    genre_keys = sorted({str(genre or "").lower().strip() for genre in genres} - {""})
+    n_pools = 0
+    for role in CREW_DEPARTMENTS:
+        pool = _get_crew_year_pool(world, role, int(year))
+        if pool is None:
+            continue
+        n_pools += 1
+        for key in genre_keys:
+            _crew_genre_weights(pool, key)
+    return n_pools
+
+
 def _crew_candidate_band(world: WorldState, pool: CrewYearPool, genre: str, target_n: int) -> np.ndarray:
     genre_key = str(genre or "").lower().strip()
     cached = pool.genre_band_cache.get(genre_key)
