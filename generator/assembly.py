@@ -1507,6 +1507,11 @@ class CastYearCache:
     style_tagged_uniq_inv: tuple[np.ndarray, np.ndarray] | None = None
     style_hint_cache: dict[str, np.ndarray] = field(default_factory=dict)
     market_uniq_inv: tuple[np.ndarray, np.ndarray] | None = None
+    # Per-year, whole pool (sliced per actor view): cooldown floor/decay by career stage,
+    # and actor_tag_sets as an object array (same set objects) for fast gathers.
+    cooldown_floor_all: np.ndarray | None = None
+    cooldown_decay_all: np.ndarray | None = None
+    actor_tag_sets_arr: np.ndarray | None = None
 
 
 @dataclass(slots=True)
@@ -2126,6 +2131,34 @@ def _actor_avoid_genre_match(world: WorldState, cache: CastYearCache, genre: str
     return cached
 
 
+def _cooldown_by_stage(stage_vals: Any) -> tuple[np.ndarray, np.ndarray]:
+    """Cast cooldown floor and decay per actor from its career stage (1.0 / 0.15 otherwise)."""
+    n = len(stage_vals)
+    cooldown_floor = np.ones(n, dtype=np.float32)
+    cooldown_decay = np.full(n, 0.15, dtype=np.float32)
+    if n:
+        stage_vals_arr = np.asarray(stage_vals, dtype=object)
+        for stage_name, floor in {
+            "legend": 0.70,
+            "prime": 0.45,
+            "veteran": 0.50,
+            "rising": 0.25,
+            "retired": 0.05,
+        }.items():
+            stage_mask = stage_vals_arr == stage_name
+            if not np.any(stage_mask):
+                continue
+            cooldown_floor[stage_mask] = np.float32(floor)
+            cooldown_decay[stage_mask] = np.float32({
+                "legend": 0.07,
+                "prime": 0.13,
+                "veteran": 0.10,
+                "rising": 0.18,
+                "retired": 0.30,
+            }.get(stage_name, 0.15))
+    return cooldown_floor, cooldown_decay
+
+
 def _build_actor_static_block(world: WorldState, concept: dict) -> ActorStaticBlock:
     year = int(concept["year"])
     genre = str(concept["genre"])
@@ -2203,7 +2236,12 @@ def _build_actor_static_block(world: WorldState, concept: dict) -> ActorStaticBl
     else:
         style_mult = np.ones(n, dtype=float)
     if policy_enabled and cache.actor_tag_sets is not None:
-        actor_tag_sets = [cache.actor_tag_sets[i] for i in candidate_idx.tolist()] if cache.actor_tag_sets is not None else None
+        # Same list of the same set objects as [cache.actor_tag_sets[i] for i in candidate_idx].
+        if getattr(cache, "actor_tag_sets_arr", None) is None:
+            tag_arr = np.empty(len(cache.actor_tag_sets), dtype=object)
+            tag_arr[:] = cache.actor_tag_sets
+            cache.actor_tag_sets_arr = tag_arr
+        actor_tag_sets = cache.actor_tag_sets_arr[candidate_idx].tolist()
 
     avoid_genre_mult = np.ones(n, dtype=float)
     sparse_avoid = getattr(world, "_latent_avoid_genres", None)
@@ -2279,8 +2317,14 @@ def _build_actor_static_block(world: WorldState, concept: dict) -> ActorStaticBl
     immutable_scores *= company_aff_mult
     top_cut = float(np.quantile(immutable_scores, 0.95)) if len(immutable_scores) > 30 else float(np.max(immutable_scores) if len(immutable_scores) else 0.0)
     top_star_mask = immutable_scores >= top_cut
-    sorted_base = np.sort(immutable_scores)[::-1]
-    sim_threshold = float(sorted_base[min(199, len(sorted_base) - 1)]) * 0.5 if len(sorted_base) else 0.0
+    # The 200th-largest score (or the smallest when fewer): an order statistic, so
+    # np.partition gives the same value as a full descending sort.
+    n_scores = len(immutable_scores)
+    if n_scores:
+        kth = n_scores - 1 - min(199, n_scores - 1)
+        sim_threshold = float(np.partition(immutable_scores, kth)[kth]) * 0.5
+    else:
+        sim_threshold = 0.0
     shortlist = _shortlist_budget(world, "cast", 120)
     base_focus_size = min(
         len(candidate_idx),
@@ -2295,28 +2339,12 @@ def _build_actor_static_block(world: WorldState, concept: dict) -> ActorStaticBl
         exploration_share=_prior_float(world, "cast_base_focus_exploration", 0.45, lo=0.0, hi=0.60),
     )
 
-    cooldown_floor = np.ones(n, dtype=np.float32)
-    cooldown_decay = np.full(n, 0.15, dtype=np.float32)
-    if len(stage_vals):
-        stage_vals_arr = np.asarray(stage_vals, dtype=object)
-        for stage_name, floor in {
-            "legend": 0.70,
-            "prime": 0.45,
-            "veteran": 0.50,
-            "rising": 0.25,
-            "retired": 0.05,
-        }.items():
-            stage_mask = stage_vals_arr == stage_name
-            if not np.any(stage_mask):
-                continue
-            cooldown_floor[stage_mask] = np.float32(floor)
-            cooldown_decay[stage_mask] = np.float32({
-                "legend": 0.07,
-                "prime": 0.13,
-                "veteran": 0.10,
-                "rising": 0.18,
-                "retired": 0.30,
-            }.get(stage_name, 0.15))
+    # Stage -> floor/decay depends only on each actor's stage (fixed for the year's pool),
+    # so it is mapped once per year for the whole pool and sliced per view.
+    if getattr(cache, "cooldown_floor_all", None) is None:
+        cache.cooldown_floor_all, cache.cooldown_decay_all = _cooldown_by_stage(cache.stage_vals)
+    cooldown_floor = cache.cooldown_floor_all[candidate_idx]
+    cooldown_decay = cache.cooldown_decay_all[candidate_idx]
 
     actor_tag_bitmasks = cache.actor_tag_bitmasks[candidate_idx].copy() if cache.actor_tag_bitmasks is not None else None
     policy_rule_mult = None
