@@ -23,4 +23,32 @@ echo "$(date '+%F %T') SF10 finished; starting joint M6 (git $(git -C /tmp/holly
 cd /tmp/hollywood-m6 && PY=/tmp/hollywood/.venv/bin/python bash tools/scaleout/m6_run.sh $S /tmp/hollywood-runs/m6-sf10 \
   --db hollywood_sf10 --parallel 32 --joint sf1=/tmp/hollywood-runs/sf1,hollywood_sf1 \
   --joint-pool '/tmp/hollywood-runs/m6-sf1/{wl}_[0-9]*/candidates/*/candidates.csv' >> $L 2>&1
-echo "$(date '+%F %T') M6 finished: $(tr '\n' ' ' < /tmp/hollywood-runs/m6-sf10/final/coverage.txt 2>/dev/null)" >> $L
+echo "$(date '+%F %T') M6 SF10 pass finished: $(tr '\n' ' ' < /tmp/hollywood-runs/m6-sf10/final/coverage.txt 2>/dev/null)" >> $L
+# Second pass for queries without a joint selection: mine SF1 with SF10 as the joint dataset
+# (the SF1 search with the SF10 constraint), pools = SF10's candidates of the first pass.
+missing=""
+for wl in job_light job job_complex; do
+  for q in $(ls queries/$wl/*.sql | xargs -n1 basename | sed 's/\.sql$//'); do
+    [ -f /tmp/hollywood-runs/m6-sf10/final/$wl/$q.sql ] || missing="$missing,$wl/$q"
+  done
+done
+missing=${missing#,}
+if [ -n "$missing" ]; then
+  echo "$(date '+%F %T') second pass (SF1 miner, joint SF10) for: $missing" >> $L
+  PY=/tmp/hollywood/.venv/bin/python bash tools/scaleout/m6_run.sh /tmp/hollywood-runs/sf1 /tmp/hollywood-runs/m6-sf1-joint \
+    --db hollywood_sf1 --parallel 32 --phases mine,collect --only "$missing" --joint sf10=$S,hollywood_sf10 \
+    --joint-pool '/tmp/hollywood-runs/m6-sf10/mine/{wl}/*/candidates/*/candidates.csv' >> $L 2>&1
+fi
+# One workload for both scales: <m6-joint>/final/<wl>/*.sql
+J=/tmp/hollywood-runs/m6-joint; rm -rf $J/final; mkdir -p $J/final
+for wl in job_light job job_complex; do
+  mkdir -p $J/final/$wl
+  cp /tmp/hollywood-runs/m6-sf10/final/$wl/*.sql $J/final/$wl/ 2>/dev/null
+  for f in /tmp/hollywood-runs/m6-sf1-joint/final/$wl/*.sql; do
+    [ -f "$f" ] && [ ! -f $J/final/$wl/$(basename $f) ] && cp "$f" $J/final/$wl/
+  done
+  n=$(ls $J/final/$wl | wc -l); src=$(ls queries/$wl/*.sql | wc -l)
+  miss=$(comm -13 <(ls $J/final/$wl | sort) <(ls queries/$wl | grep '\.sql$' | sort) | tr '\n' ' ')
+  echo "$wl: $n of $src${miss:+ (missing: $miss)}" >> $J/final/coverage.txt
+done
+echo "$(date '+%F %T') JOINT M6 finished: $(tr '\n' ' ' < $J/final/coverage.txt)" >> $L
