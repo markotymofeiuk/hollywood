@@ -2179,6 +2179,9 @@ def _cooldown_by_stage(stage_vals: Any) -> tuple[np.ndarray, np.ndarray]:
     return cooldown_floor, cooldown_decay
 
 
+_COLLAB_STYLE_CODES = {"solo": 0, "ensemble": 1, "chameleon": 2, "mentorship": 3}  # == world_state collab_labels
+
+
 def _build_actor_static_block(world: WorldState, concept: dict) -> ActorStaticBlock:
     year = int(concept["year"])
     genre = str(concept["genre"])
@@ -2281,7 +2284,6 @@ def _build_actor_static_block(world: WorldState, concept: dict) -> ActorStaticBl
 
     if li_arr is not None and latent_collab is not None and valid_li.any():
         safe_li = np.clip(li_arr, 0, len(latent_collab) - 1)
-        styles = latent_collab[safe_li]
         cs = cast_size
         style_to_mult = {
             "solo": 0.6 if cs >= 6 else (1.5 if cs <= 3 else 1.0),
@@ -2289,9 +2291,20 @@ def _build_actor_static_block(world: WorldState, concept: dict) -> ActorStaticBl
             "chameleon": 1.0,
             "mentorship": 1.3 if cs >= 4 else 1.0,
         }
-        for style_name, mult in style_to_mult.items():
-            mask = valid_li & (styles == style_name)
-            collab_mult[mask] = mult
+        collab_codes = getattr(world, "_latent_collab_code", None)
+        if collab_codes is not None and len(collab_codes) == len(latent_collab) and style_to_mult["chameleon"] == 1.0:
+            # world._latent_collab_code holds the same labels as int8 codes (built in the
+            # same loop); styles that are none of the four get code 2 ("chameleon"),
+            # whose multiplier is 1.0 = the value they keep in the string version.
+            style_codes = collab_codes[safe_li]
+            for style_name, mult in style_to_mult.items():
+                mask = valid_li & (style_codes == _COLLAB_STYLE_CODES[style_name])
+                collab_mult[mask] = mult
+        else:
+            styles = latent_collab[safe_li]
+            for style_name, mult in style_to_mult.items():
+                mask = valid_li & (styles == style_name)
+                collab_mult[mask] = mult
 
     tier_ctro = {"Epic": 2.5, "A": 1.8, "Mid": 1.0, "Indie": 0.3, "Micro": 0.1}.get(tier, 1.0)
     controversy_mult = np.ones(n, dtype=float)
@@ -5775,6 +5788,21 @@ def _append_ranked_keyword_candidates(
     added = 0
     if limit <= 0:
         return added
+    if isinstance(ranked_indices, np.ndarray) and isinstance(mask, np.ndarray) and mask.dtype == bool:
+        # The same walk over only the ranked indices the mask allows (the others
+        # are skipped by the loop below anyway), in chunks so an early stop stays cheap.
+        allowed = ranked_indices[mask[ranked_indices]]
+        for start in range(0, len(allowed), 64):
+            chunk = allowed[start:start + 64]
+            for candidate_idx, candidate_id in zip(chunk.tolist(), keyword_ids[chunk].tolist()):
+                if candidate_id in chosen_id_set:
+                    continue
+                chosen_indices.append(candidate_idx)
+                chosen_id_set.add(candidate_id)
+                added += 1
+                if added >= int(limit) or len(chosen_indices) >= int(max_total):
+                    return added
+        return added
     for candidate_idx in ranked_indices:
         candidate_idx = int(candidate_idx)
         candidate_id = int(keyword_ids[candidate_idx])
@@ -5939,6 +5967,28 @@ def _keyword_static_view(world: WorldState) -> dict:
     return view
 
 
+def _keyword_view_mask(view: dict, column: str, value: str) -> np.ndarray:
+    """view[column] == value, cached in the view (the keyword arrays are fixed)."""
+    cache = view.setdefault("_eq_masks", {})
+    key = (column, value)
+    mask = cache.get(key)
+    if mask is None:
+        mask = np.asarray(view[column] == value, dtype=bool)
+        mask.flags.writeable = False
+        cache[key] = mask
+    return mask
+
+
+def _keyword_franchise_family_mask(view: dict) -> np.ndarray:
+    """np.isin(motif_family, ["franchise", "sequel_drift"]), cached in the view."""
+    mask = view.get("_franchise_family_mask")
+    if mask is None:
+        mask = np.isin(view["motif_family"], np.array(["franchise", "sequel_drift"], dtype=object))
+        mask.flags.writeable = False
+        view["_franchise_family_mask"] = mask
+    return mask
+
+
 def _keyword_genre_masks(view: dict, genre: str, related_genres: set[str]) -> tuple[np.ndarray, np.ndarray, np.ndarray, np.ndarray]:
     key = (genre, tuple(sorted(related_genres)))
     cached = view["genre_masks"].get(key)
@@ -6092,27 +6142,27 @@ def pick_keywords(world: WorldState, concept: dict, n: int = None, company_ids: 
 
     if _keyword_motifs_enabled(world):
         for family_name, boost in year_slate_family_boosts.items():
-            weights *= np.where(motif_family == family_name, float(boost), 1.0)
+            weights *= np.where(_keyword_view_mask(view, "motif_family", family_name), float(boost), 1.0)
         weights *= np.where(specificity <= 1, float(keyword_cfg["specificity_tier1_penalty"]), 1.0)
         weights *= np.where(generic_motif_mask, float(keyword_cfg["generic_motif_penalty"]), 1.0)
         weights *= np.where(specific_story_mask, float(keyword_cfg["specific_story_boost"]), 1.0)
         if franchise is not None:
             weights *= np.where(
-                scope_hint == "franchise",
+                _keyword_view_mask(view, "scope_hint", "franchise"),
                 float(keyword_cfg["franchise_scope_boost_base"])
                 + float(keyword_cfg["franchise_scope_affinity_scale"]) * np.clip(franchise_affinity, 0.0, 1.0),
                 1.0,
             )
             weights *= np.where(
-                np.isin(motif_family, np.array(["franchise", "sequel_drift"], dtype=object)),
+                _keyword_franchise_family_mask(view),
                 float(keyword_cfg["franchise_family_boost"]),
                 1.0,
             )
             weights *= float(keyword_cfg["franchise_recurrence_base"]) + float(keyword_cfg["franchise_recurrence_scale"]) * np.clip(recurrence_strength, 0.0, 1.0)
         else:
-            weights *= np.where(scope_hint == "franchise", float(keyword_cfg["nonfranchise_scope_penalty"]), 1.0)
+            weights *= np.where(_keyword_view_mask(view, "scope_hint", "franchise"), float(keyword_cfg["nonfranchise_scope_penalty"]), 1.0)
             weights *= np.where(
-                np.isin(motif_family, np.array(["franchise", "sequel_drift"], dtype=object)),
+                _keyword_franchise_family_mask(view),
                 float(keyword_cfg["nonfranchise_family_penalty"]),
                 1.0,
             )
@@ -6156,9 +6206,18 @@ def pick_keywords(world: WorldState, concept: dict, n: int = None, company_ids: 
         company_key = (frozenset(company_genres), frozenset(company_related))
         company_masks = view["company_masks"].get(company_key)
         if company_masks is None:
+            # Each mask value depends only on the keyword's topic: evaluate it once per
+            # distinct topic and spread it with the topic codes (built once per view).
+            topic_codes = view.get("_kw_topic_codes")
+            if topic_codes is None:
+                topic_index: dict = {}
+                topic_inv = np.fromiter((topic_index.setdefault(topic, len(topic_index)) for topic in kw_topic), dtype=np.int64, count=len(kw_topic))
+                topic_codes = (list(topic_index), topic_inv)
+                view["_kw_topic_codes"] = topic_codes
+            topic_uniq, topic_inv = topic_codes
             company_masks = (
-                np.array([(bool(topic) and topic in company_genres) for topic in kw_topic], dtype=bool),
-                np.array([(bool(topic) and topic in company_related) for topic in kw_topic], dtype=bool),
+                np.array([(bool(topic) and topic in company_genres) for topic in topic_uniq], dtype=bool)[topic_inv],
+                np.array([(bool(topic) and topic in company_related) for topic in topic_uniq], dtype=bool)[topic_inv],
             )
             if len(view["company_masks"]) >= 4096:
                 view["company_masks"].clear()
@@ -6180,7 +6239,7 @@ def pick_keywords(world: WorldState, concept: dict, n: int = None, company_ids: 
         return []
 
     exact_story_mask = exact_genre_mask & ~generic_motif_mask
-    franchise_story_mask = (scope_hint == "franchise") | np.isin(motif_family, np.array(["franchise", "sequel_drift"], dtype=object))
+    franchise_story_mask = _keyword_view_mask(view, "scope_hint", "franchise") | _keyword_franchise_family_mask(view)
     lexical_story_mask = concept_mask > 0.0
     company_story_mask = exact_company_mask | related_company_mask
     support_story_mask = (primary_related_mask | lexical_story_mask | franchise_story_mask | company_story_mask) & ~generic_motif_mask
@@ -6213,7 +6272,8 @@ def pick_keywords(world: WorldState, concept: dict, n: int = None, company_ids: 
     slot_targets["exact_anchor"] = int(exact_topic_target)
     _kw_trace("slot_plan", requested_count=int(n), exact_topic_min=int(exact_topic_min), exact_topic_target=int(exact_topic_target), primary_plus_related_min=int(primary_plus_related_min), generic_cap=int(generic_limit), off_genre_cap=int(off_genre_limit), related_genres=sorted(related_genres), slot_targets={key: int(value) for key, value in slot_targets.items()})
 
-    ranked_indices = np.argsort(probs)[::-1].tolist()
+    ranked_array = np.argsort(probs)[::-1]
+    ranked_indices = ranked_array.tolist()
     chosen_indices: list[int] = []
     chosen_id_set: set[int] = set()
     exact_slot_mask = exact_anchor_mask & exact_genre_mask & ~generic_motif_mask
@@ -6224,31 +6284,31 @@ def pick_keywords(world: WorldState, concept: dict, n: int = None, company_ids: 
     exact_backup_mask = exact_story_mask & ~off_genre_mask
     related_backup_mask = primary_related_mask & ~generic_motif_mask & ~off_genre_mask
 
-    _append_ranked_keyword_candidates(ranked_indices, keyword_ids, chosen_indices, chosen_id_set, exact_slot_mask, int(exact_topic_target), max_total=int(n))
+    _append_ranked_keyword_candidates(ranked_array, keyword_ids, chosen_indices, chosen_id_set, exact_slot_mask, int(exact_topic_target), max_total=int(n))
     if _selected_keyword_mask_count(chosen_indices, exact_genre_mask) < exact_topic_target:
-        _append_ranked_keyword_candidates(ranked_indices, keyword_ids, chosen_indices, chosen_id_set, exact_backup_mask, int(exact_topic_target - _selected_keyword_mask_count(chosen_indices, exact_genre_mask)), max_total=int(n))
+        _append_ranked_keyword_candidates(ranked_array, keyword_ids, chosen_indices, chosen_id_set, exact_backup_mask, int(exact_topic_target - _selected_keyword_mask_count(chosen_indices, exact_genre_mask)), max_total=int(n))
 
     primary_related_target = max(int(primary_plus_related_min), int(slot_targets.get("exact_anchor", 0)) + int(slot_targets.get("related_support", 0)))
     if _selected_keyword_mask_count(chosen_indices, primary_related_mask) < primary_related_target:
-        _append_ranked_keyword_candidates(ranked_indices, keyword_ids, chosen_indices, chosen_id_set, related_slot_mask, int(primary_related_target - _selected_keyword_mask_count(chosen_indices, primary_related_mask)), max_total=int(n))
+        _append_ranked_keyword_candidates(ranked_array, keyword_ids, chosen_indices, chosen_id_set, related_slot_mask, int(primary_related_target - _selected_keyword_mask_count(chosen_indices, primary_related_mask)), max_total=int(n))
     if _selected_keyword_mask_count(chosen_indices, primary_related_mask) < primary_plus_related_min:
-        _append_ranked_keyword_candidates(ranked_indices, keyword_ids, chosen_indices, chosen_id_set, related_backup_mask, int(primary_plus_related_min - _selected_keyword_mask_count(chosen_indices, primary_related_mask)), max_total=int(n))
+        _append_ranked_keyword_candidates(ranked_array, keyword_ids, chosen_indices, chosen_id_set, related_backup_mask, int(primary_plus_related_min - _selected_keyword_mask_count(chosen_indices, primary_related_mask)), max_total=int(n))
 
     if _selected_keyword_mask_count(chosen_indices, specific_story_mask) < int(slot_targets.get("story_specific", 0)):
-        _append_ranked_keyword_candidates(ranked_indices, keyword_ids, chosen_indices, chosen_id_set, story_slot_mask, int(slot_targets.get("story_specific", 0) - _selected_keyword_mask_count(chosen_indices, specific_story_mask)), max_total=int(n))
+        _append_ranked_keyword_candidates(ranked_array, keyword_ids, chosen_indices, chosen_id_set, story_slot_mask, int(slot_targets.get("story_specific", 0) - _selected_keyword_mask_count(chosen_indices, specific_story_mask)), max_total=int(n))
     if franchise is not None and _selected_keyword_mask_count(chosen_indices, franchise_story_mask) < int(slot_targets.get("franchise", 0)):
-        _append_ranked_keyword_candidates(ranked_indices, keyword_ids, chosen_indices, chosen_id_set, franchise_slot_mask, int(slot_targets.get("franchise", 0) - _selected_keyword_mask_count(chosen_indices, franchise_story_mask)), max_total=int(n))
+        _append_ranked_keyword_candidates(ranked_array, keyword_ids, chosen_indices, chosen_id_set, franchise_slot_mask, int(slot_targets.get("franchise", 0) - _selected_keyword_mask_count(chosen_indices, franchise_story_mask)), max_total=int(n))
     if _selected_keyword_mask_count(chosen_indices, generic_motif_mask) < int(slot_targets.get("generic", 0)):
-        _append_ranked_keyword_candidates(ranked_indices, keyword_ids, chosen_indices, chosen_id_set, generic_slot_mask, int(slot_targets.get("generic", 0) - _selected_keyword_mask_count(chosen_indices, generic_motif_mask)), max_total=int(n))
+        _append_ranked_keyword_candidates(ranked_array, keyword_ids, chosen_indices, chosen_id_set, generic_slot_mask, int(slot_targets.get("generic", 0) - _selected_keyword_mask_count(chosen_indices, generic_motif_mask)), max_total=int(n))
 
     for mask in (exact_backup_mask, related_backup_mask, story_slot_mask, franchise_slot_mask, support_story_mask & ~off_genre_mask, generic_slot_mask, ~off_genre_mask):
         if len(chosen_indices) >= int(n):
             break
-        _append_ranked_keyword_candidates(ranked_indices, keyword_ids, chosen_indices, chosen_id_set, mask, int(n - len(chosen_indices)), max_total=int(n))
+        _append_ranked_keyword_candidates(ranked_array, keyword_ids, chosen_indices, chosen_id_set, mask, int(n - len(chosen_indices)), max_total=int(n))
     if len(chosen_indices) < int(n):
         remaining_off_budget = max(0, int(off_genre_limit - _selected_keyword_mask_count(chosen_indices, off_genre_mask)))
         if remaining_off_budget > 0:
-            _append_ranked_keyword_candidates(ranked_indices, keyword_ids, chosen_indices, chosen_id_set, off_genre_mask & ~generic_motif_mask, min(remaining_off_budget, int(n - len(chosen_indices))), max_total=int(n))
+            _append_ranked_keyword_candidates(ranked_array, keyword_ids, chosen_indices, chosen_id_set, off_genre_mask & ~generic_motif_mask, min(remaining_off_budget, int(n - len(chosen_indices))), max_total=int(n))
 
     _repair_keyword_topic_support(
         ranked_indices=ranked_indices,

@@ -216,12 +216,14 @@ def _warm_shard_static_caches(world) -> None:
     shard time at SF1. Pure functions of the bank (no RNG), so building them here
     instead of in the shard changes nothing but time and memory.
     """
-    from assembly import _character_name_bank_cache, _character_name_pool_indices, _latent_avoid_genre_index
+    from assembly import _character_name_bank_cache, _character_name_pool_indices, _keyword_static_view, _latent_avoid_genre_index
 
     cache = _character_name_bank_cache(world)
     if int(cache.get("size", 0)) > 0 and "archetype_index" not in cache:
         _character_name_pool_indices(world, cache, "", "", "")  # builds the archetype/gender index maps
     _latent_avoid_genre_index(world)  # genre -> avoiders (static latents)
+    if getattr(world, "keywords", None) is not None:
+        _keyword_static_view(world)  # per-keyword arrays (world.keywords is fixed in step 100)
 
 
 def _scaled_tv_series_target(n_movies: int, world: WorldState | None = None) -> int:
