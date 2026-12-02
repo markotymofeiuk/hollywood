@@ -39,3 +39,4 @@ reports/
 Thumbs.db
 .idea/
 .vscode/
+generator/_native/
