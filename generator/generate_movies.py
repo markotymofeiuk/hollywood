@@ -8,6 +8,15 @@ Imports all components from the modular split:
 No business logic lives here -- only orchestration & I/O.
 """
 import copy
+import os as _os
+
+# DATA_SYS_STEP100_BLAS_THREADS=N: OpenBLAS threads per process (read at numpy import, so set
+# here first). Step 100's only BLAS call in the movie loop is a small (candidates x 8) @ (8,)
+# product; with the default (one thread per core) every forked shard starts its own pool, and
+# 16 shards x 64 spinning threads compete with the shards' main threads. N=1: SF1 year 2010
+# (k=8) byte-identical files (176/176), shard phase 79 s -> 74 s.
+if str(_os.environ.get("DATA_SYS_STEP100_BLAS_THREADS", "") or "").strip():
+    _os.environ.setdefault("OPENBLAS_NUM_THREADS", str(_os.environ["DATA_SYS_STEP100_BLAS_THREADS"]).strip())
 import pandas as pd
 import numpy as np
 import gc
