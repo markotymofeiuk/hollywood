@@ -37,6 +37,12 @@ EXISTS_ENGINE = "postgres"
 PG_AGREE_TIMEOUT_MS = 60_000
 DUCKDB_COUNT_TIMEOUT_SEC = 900
 COUNT_STATS: dict[str, int] = {"pg_agree_ok": 0, "pg_agree_timeout": 0}
+# --joint-duckdb <file>: another dataset's DuckDB file (e.g. SF1 while mining SF10).
+# A state counts as nonempty only if it also returns a row there, so every
+# candidate is a valid query on both datasets (one SQL text for both scales).
+JOINT_DUCKDB = None
+JOINT_LABEL = "joint"
+JOINT_STATS: dict[str, int] = {"joint_nonempty": 0, "joint_empty": 0, "joint_failed": 0}
 # Keep this as a grouped atom. SLOT_RE embeds it inside larger alternatives; if
 # the string/number alternation is not grouped, multi-line IN clauses can be
 # partially skipped and the adapter silently fails to search those literals.
@@ -665,6 +671,20 @@ def has_rows(runner: "PostgresRunner", sql: str) -> int:
         return 1 if DUCKDB_AGREE.execute(normalize_sql_for_duckdb(strip_to_exists(sql))).fetchone() is not None else 0
     except Exception as exc:
         raise RuntimeError(f"duckdb exists failed: {str(exc).splitlines()[0][:200]}") from exc
+    finally:
+        timer.cancel()
+
+
+def joint_has_rows(sql: str) -> int:
+    """1 if sql returns a row on the --joint-duckdb file (bounded by --duckdb-count-timeout-sec)."""
+    import threading
+
+    timer = threading.Timer(DUCKDB_COUNT_TIMEOUT_SEC, JOINT_DUCKDB.interrupt)
+    timer.start()
+    try:
+        return 1 if JOINT_DUCKDB.execute(normalize_sql_for_duckdb(strip_to_exists(sql))).fetchone() is not None else 0
+    except Exception as exc:
+        raise RuntimeError(f"{JOINT_LABEL} exists failed: {str(exc).splitlines()[0][:200]}") from exc
     finally:
         timer.cancel()
 
@@ -1408,6 +1428,16 @@ def evaluate_state(
                 result = (0, f"duckdb count {duck} != postgres count {actual}")
     except Exception as exc:
         result = (0, str(exc).splitlines()[0][:240])
+    if JOINT_DUCKDB is not None and result[0] > 0 and result[1] is None:
+        try:
+            if joint_has_rows(sql):
+                JOINT_STATS["joint_nonempty"] += 1
+            else:
+                JOINT_STATS["joint_empty"] += 1
+                result = (0, f"no rows on {JOINT_LABEL}")
+        except Exception as exc:
+            JOINT_STATS["joint_failed"] += 1
+            result = (0, str(exc).splitlines()[0][:240])
     cache[state_key] = result
     return result
 
@@ -2151,6 +2181,16 @@ def run_benchmark(args: argparse.Namespace) -> dict[str, Any]:
             DUCKDB_AGREE.execute(f"SET threads TO {int(args.duckdb_threads)}")
         if args.duckdb_memory_limit:
             DUCKDB_AGREE.execute(f"SET memory_limit = '{args.duckdb_memory_limit}'")
+    if args.joint_duckdb:
+        import duckdb
+
+        global JOINT_DUCKDB, JOINT_LABEL
+        JOINT_DUCKDB = duckdb.connect(str(Path(args.joint_duckdb).resolve()), read_only=True)
+        JOINT_LABEL = str(args.joint_label or Path(args.joint_duckdb).resolve().parent.parent.name)
+        if int(args.duckdb_threads) > 0:
+            JOINT_DUCKDB.execute(f"SET threads TO {int(args.duckdb_threads)}")
+        if args.duckdb_memory_limit:
+            JOINT_DUCKDB.execute(f"SET memory_limit = '{args.duckdb_memory_limit}'")
     global COUNT_ENGINE, PG_AGREE_TIMEOUT_MS, DUCKDB_COUNT_TIMEOUT_SEC, EXISTS_ENGINE
     COUNT_ENGINE = str(args.count_engine)
     EXISTS_ENGINE = str(args.exists_engine)
@@ -2440,6 +2480,13 @@ def build_parser() -> argparse.ArgumentParser:
         help="Do not run ANALYZE at start: keep the database's current statistics, e.g. when re-mining part of a "
         "workload whose other chunks were selected under these statistics.",
     )
+    parser.add_argument(
+        "--joint-duckdb",
+        default=None,
+        help="Another dataset's DuckDB file: a state is nonempty only if it also returns a row there "
+        "(same SQL valid at two scales). Uses --duckdb-threads/--duckdb-memory-limit/--duckdb-count-timeout-sec.",
+    )
+    parser.add_argument("--joint-label", default="", help="Name of the --joint-duckdb dataset in notes (default: its run directory).")
     parser.add_argument("--duckdb-threads", type=int, default=0, help="Threads for the --duckdb-agree connection (0 = DuckDB default).")
     parser.add_argument("--duckdb-memory-limit", default="", help="memory_limit for the --duckdb-agree connection, e.g. 2GB.")
     parser.add_argument(
@@ -2480,6 +2527,7 @@ def main() -> None:
                 "duckdb_errors": summary["duckdb_errors"],
                 "count_engine": COUNT_ENGINE,
                 "count_checks": dict(COUNT_STATS),
+                **({"joint_checks": {"label": JOINT_LABEL, **JOINT_STATS}} if JOINT_DUCKDB is not None else {}),
             },
             indent=2,
         )
