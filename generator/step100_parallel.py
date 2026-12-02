@@ -660,6 +660,70 @@ def shard_seed(world_seed: Any, year: int, shard: int) -> int:
     return int(digest, 16)
 
 
+def start_stack_sampler(path: str, *, interval: float = 0.01, flush_every: float = 60.0) -> Callable[[], None]:
+    """Diagnostics only (DATA_SYS_STEP100_SAMPLE_PROFILE=<dir>): a daemon thread samples
+    the calling thread's Python stack every `interval` seconds and rewrites `path` with
+    inclusive and self sample counts per function every `flush_every` seconds. It only
+    reads frames, so the program's results are unchanged. Returns a stop function."""
+    target = threading.get_ident()
+    inclusive: dict[str, int] = defaultdict(int)
+    self_counts: dict[str, int] = defaultdict(int)
+    lines: dict[str, int] = defaultdict(int)
+    total = [0]
+    stop = threading.Event()
+    started = time.time()
+
+    def write() -> None:
+        def top(counts: dict[str, int], n: int) -> list[str]:
+            return [f"{c:9d} {100.0 * c / max(1, total[0]):6.2f}%  {k}" for k, c in sorted(counts.items(), key=lambda kv: -kv[1])[:n]]
+        out = [f"samples {total[0]} over {time.time() - started:.0f}s (interval {interval}s)", "", "INCLUSIVE"]
+        out += top(inclusive, 80) + ["", "SELF"] + top(self_counts, 50) + ["", "SELF LINES"] + top(lines, 50)
+        tmp = path + ".tmp"
+        with open(tmp, "w", encoding="utf-8") as handle:
+            handle.write("\n".join(out) + "\n")
+        os.replace(tmp, path)
+
+    def run() -> None:
+        last = time.time()
+        while not stop.wait(interval):
+            frame = sys._current_frames().get(target)
+            if frame is None:
+                continue
+            total[0] += 1
+            seen = set()
+            first = True
+            while frame is not None:
+                code = frame.f_code
+                key = f"{code.co_filename.rsplit('/', 1)[-1]}:{code.co_name}"
+                if first:
+                    self_counts[key] += 1
+                    lines[f"{key}:{frame.f_lineno}"] += 1
+                    first = False
+                if key not in seen:
+                    inclusive[key] += 1
+                    seen.add(key)
+                frame = frame.f_back
+            if time.time() - last >= flush_every:
+                last = time.time()
+                try:
+                    write()
+                except Exception:
+                    pass
+
+    thread = threading.Thread(target=run, name="stack-sampler", daemon=True)
+    thread.start()
+
+    def finish() -> None:
+        stop.set()
+        thread.join(timeout=5)
+        try:
+            write()
+        except Exception:
+            pass
+
+    return finish
+
+
 def child_setup(world: Any, *, shard: int, shards: int, year: int, reseed: bool, resume_manager: Any) -> GraphCallRecorder:
     """Prepare a freshly forked child to assemble its shard of a year."""
     import llm_provider

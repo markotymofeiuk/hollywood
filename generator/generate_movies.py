@@ -2192,10 +2192,21 @@ def assemble_movies(world: WorldState, n_movies: int = 5000,
 
             memtrace_start = _private_dirty_gb()
             tracemalloc.start(1)
+        # DATA_SYS_STEP100_SAMPLE_PROFILE=<dir>: sampled stack profile of this shard,
+        # rewritten every minute (low overhead; reads frames only).
+        sample_dir = str(os.getenv("DATA_SYS_STEP100_SAMPLE_PROFILE", "") or "").strip()
+        stop_sampler = None
+        if sample_dir:
+            from step100_parallel import start_stack_sampler
+
+            os.makedirs(sample_dir, exist_ok=True)
+            stop_sampler = start_stack_sampler(os.path.join(sample_dir, f"year{int(year)}_shard{int(shard):02d}.txt"))
         started = time.perf_counter()
         for record in part:
             _assemble_record(record)
         movies_sec = time.perf_counter() - started
+        if stop_sampler is not None:
+            stop_sampler()
         if memtrace_dir:
             snapshot = tracemalloc.take_snapshot()
             traced, peak = tracemalloc.get_traced_memory()
