@@ -1371,8 +1371,15 @@ def generate_movie_links(title_id: int, genre: str, year: int,
     # A6-FIX: exponential recency bias instead of linear.
     # Recent movies are 3-5x more likely to be linked (remakes/spinoffs
     # overwhelmingly reference recent hits, not obscure 1970s films).
-    recency_w = np.exp(np.arange(n, dtype=float) * 0.008)
-    recency_w /= recency_w.sum()
+    with np.errstate(over="ignore"):
+        recency_w = np.exp(np.arange(n, dtype=float) * 0.008)
+        total = recency_w.sum()
+    if not np.isfinite(total):
+        # Pools above ~88K movies (SF10 from 2017 on) overflow exp(); scale every weight by
+        # exp(-0.008 (n-1)) first. Smaller pools keep the exact arithmetic above.
+        recency_w = np.exp((np.arange(n, dtype=float) - (n - 1)) * 0.008)
+        total = recency_w.sum()
+    recency_w /= total
     target = pool[rng.choice(n, p=recency_w)]
 
     return [{
