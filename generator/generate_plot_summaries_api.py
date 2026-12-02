@@ -466,6 +466,43 @@ def parse_json_response(text):
     return json.loads(text)
 
 
+def build_movies_data(movies_df: pd.DataFrame, flat_df: pd.DataFrame | None) -> list[dict]:
+    """The per-movie prompt context (everything a summary prompt says about the movie)."""
+    movies_data = []
+    flat_title_ids = set(flat_df["title_id"].values) if flat_df is not None else set()
+    # First flat row per title_id, built once (was a full-table scan per movie).
+    flat_first_row = {}
+    if flat_df is not None:
+        for flat_row in flat_df.drop_duplicates("title_id", keep="first").itertuples(index=False):
+            flat_first_row[flat_row.title_id] = flat_row
+    for _, row in movies_df.iterrows():
+        mid = row["title_id"]
+        m = {
+            "title_id": mid,
+            "title": row["title"],
+            "genre": row["genre"],
+            "year": row["year"],
+            "production_tier": row.get("production_tier", "Mid"),
+            "country": row.get("country", ""),
+            "language": row.get("language", ""),
+            "tagline": row.get("tagline", ""),
+        }
+
+        # Get director + actors + keywords from flat table
+        if flat_df is not None and mid in flat_title_ids:
+            flat_row = flat_first_row[mid]
+            m["director"] = str(getattr(flat_row, "director", "Unknown"))
+            m["actors"] = str(getattr(flat_row, "actors", ""))
+            m["keywords"] = str(getattr(flat_row, "keywords", ""))
+        else:
+            m["director"] = "Unknown"
+            m["actors"] = ""
+            m["keywords"] = ""
+
+        movies_data.append(m)
+    return movies_data
+
+
 def _save_movie_outputs(base_dir: Path, movies_df: pd.DataFrame, all_summaries: dict[int, str]) -> None:
     movies_df["plot_summary"] = movies_df["title_id"].map(all_summaries).fillna("")
     df_to_arrow(movies_df, str(base_dir / "movie.arrow"), table_name="movie")
@@ -717,38 +754,18 @@ def main():
         flat_df = None
 
     # Build movie context for prompts
-    movies_data = []
-    flat_title_ids = set(flat_df["title_id"].values) if flat_df is not None else set()
-    # First flat row per title_id, built once (was a full-table scan per movie).
-    flat_first_row = {}
-    if flat_df is not None:
-        for flat_row in flat_df.drop_duplicates("title_id", keep="first").itertuples(index=False):
-            flat_first_row[flat_row.title_id] = flat_row
-    for _, row in movies_df.iterrows():
-        mid = row["title_id"]
-        m = {
-            "title_id": mid,
-            "title": row["title"],
-            "genre": row["genre"],
-            "year": row["year"],
-            "production_tier": row.get("production_tier", "Mid"),
-            "country": row.get("country", ""),
-            "language": row.get("language", ""),
-            "tagline": row.get("tagline", ""),
-        }
+    movies_data = build_movies_data(movies_df, flat_df)
 
-        # Get director + actors + keywords from flat table
-        if flat_df is not None and mid in flat_title_ids:
-            flat_row = flat_first_row[mid]
-            m["director"] = str(getattr(flat_row, "director", "Unknown"))
-            m["actors"] = str(getattr(flat_row, "actors", ""))
-            m["keywords"] = str(getattr(flat_row, "keywords", ""))
-        else:
-            m["director"] = "Unknown"
-            m["actors"] = ""
-            m["keywords"] = ""
+    # DATA_SYS_PLOT_EARLY=1 (or an early run present): take summaries written during
+    # step 100 (plot_early.py) for movies whose prompt inputs are unchanged; the rest
+    # are written below.
+    if (
+        str(os.environ.get("DATA_SYS_PLOT_EARLY", "") or "").strip().lower() in {"1", "true", "yes", "on"}
+        or (base_dir / "_plot_early" / "movie.arrow").exists()
+    ):
+        import plot_early
 
-        movies_data.append(m)
+        plot_early.adopt(base_dir, movies_df, movies_data)
 
     # Check which movies already have summaries
     existing_summaries = {}

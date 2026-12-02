@@ -102,6 +102,7 @@ from continuation import (
 from continuation_lifecycle import apply_lifecycle_to_world
 from text_polish import looks_like_weak_tagline, looks_like_weak_title, sanitize_tagline, sanitize_title
 import tv_early
+import plot_early
 
 YEARLY_SNAPSHOT_ENABLED = bool(SNAPSHOT_CONFIG.get("write_yearly_snapshots", False))
 
@@ -1013,6 +1014,8 @@ def assemble_movies(world: WorldState, n_movies: int = 5000,
 
     if tv_early.enabled():
         tv_early.spawn(Path(base_dir))
+    if plot_early.enabled():
+        plot_early.spawn(Path(base_dir))
     print(f"  TV series: {len(global_tables.get('tv_series', pd.DataFrame()))} series, "
           f"{len(global_tables.get('seasons', pd.DataFrame()))} seasons, "
           f"{len(global_tables.get('episodes', pd.DataFrame()))} episodes, "
@@ -1320,6 +1323,21 @@ def assemble_movies(world: WorldState, n_movies: int = 5000,
 
     def _process_year_boundary(seq_idx: int) -> None:
         """Close current_year: evolve, checkpoint, snapshot, reset the year buffers."""
+        # DATA_SYS_STEP100_SAMPLE_PROFILE=<dir>: sampled stack profile of the boundary.
+        sample_dir = str(os.getenv("DATA_SYS_STEP100_SAMPLE_PROFILE", "") or "").strip()
+        if not sample_dir:
+            _process_year_boundary_inner(seq_idx)
+            return
+        from step100_parallel import start_stack_sampler
+
+        os.makedirs(sample_dir, exist_ok=True)
+        stop_sampler = start_stack_sampler(os.path.join(sample_dir, f"boundary_year{int(current_year)}.txt"), interval=0.02)
+        try:
+            _process_year_boundary_inner(seq_idx)
+        finally:
+            stop_sampler()
+
+    def _process_year_boundary_inner(seq_idx: int) -> None:
         nonlocal year_bucket, year_buffers, spool_buffered_rows, demand_pool, plateau_recorded
         # Run evolution for the completed year
         if year_bucket:
