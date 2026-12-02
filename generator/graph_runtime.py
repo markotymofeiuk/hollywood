@@ -708,6 +708,85 @@ class OverlayEdgeStore:
             self.inactive_slots = 0
             return
 
+        if str(os.environ.get("DATA_SYS_OVERLAY_COMPACT_BY_RECORDS", "") or "").strip() == "1":
+            self._compact_by_records()
+            return
+        self._compact_arrays()
+
+    def _compact_arrays(self) -> None:
+        """compact() without an EdgeRecord per slot: the same arrays, dicts and dict order as
+        _compact_by_records (add(edge_record(slot)) for every active slot, in slot order)."""
+        flags_view = np.frombuffer(self.flags, dtype=np.uint8)
+        old_slots = np.flatnonzero(flags_view & ACTIVE_FLAG)
+        del flags_view
+        count = int(old_slots.size)
+        columns = {}
+        for name, dtype in (("src", np.uint32), ("dst", np.uint32), ("weight", np.float32),
+                            ("valid_from", np.int32), ("valid_to", np.int32), ("row_id", np.int64)):
+            view = np.frombuffer(getattr(self, name), dtype=dtype)
+            columns[name] = view[old_slots]
+            del view
+        keys = pack_edge_keys(columns["src"], columns["dst"], self.edge_type)
+
+        def packed(typecode: str, values: np.ndarray, dtype: Any) -> array:
+            out = array(typecode)
+            out.frombytes(np.ascontiguousarray(values, dtype=dtype).tobytes())
+            return out
+
+        new_keys = packed("Q", keys, np.uint64)
+        new_src = packed("I", columns["src"], np.uint32)
+        new_dst = packed("I", columns["dst"], np.uint32)
+        new_weight = packed("f", columns["weight"], np.float32)
+        new_valid_from = packed("i", columns["valid_from"], np.int32)
+        new_valid_to = packed("i", columns["valid_to"], np.int32)
+        new_row_id = packed("q", columns["row_id"], np.int64)
+        new_flags = packed("B", np.full(count, ACTIVE_FLAG, dtype=np.uint8), np.uint8)
+
+        slot_by_key = dict(zip(keys.tolist(), range(count)))
+        node_slots: dict[int, list[int]] = {}
+        src_slots: dict[int, list[int]] = {}
+        src_list = columns["src"].tolist()
+        if self.index_mode == "undirected":
+            for slot, (a, b) in enumerate(zip(src_list, columns["dst"].tolist())):
+                node_slots.setdefault(a, []).append(slot)
+                node_slots.setdefault(b, []).append(slot)
+        elif self.index_mode == "src":
+            for slot, a in enumerate(src_list):
+                src_slots.setdefault(a, []).append(slot)
+
+        new_slot_of = dict(zip(old_slots.tolist(), range(count)))
+        weights = columns["weight"].tolist()
+
+        def remap(values: dict, keep: Callable[[int, Any], bool], convert: Callable[[Any], Any]) -> dict:
+            items = []
+            for old, value in values.items():
+                new = new_slot_of.get(int(old))
+                if new is not None and keep(new, value):
+                    items.append((new, convert(value)))
+            items.sort(key=lambda item: item[0])
+            return dict(items)
+
+        # _append_sidecars' rules applied to edge_record's values for each slot
+        self.reason_by_slot = remap(self.reason_by_slot, lambda new, v: bool(v), str)
+        self.source_kind_by_slot = remap(self.source_kind_by_slot, lambda new, v: bool(v), str)
+        self.source_batch_by_slot = remap(self.source_batch_by_slot, lambda new, v: bool(v), str)
+        self.raw_weight_by_slot = remap(self.raw_weight_by_slot, lambda new, v: float(v) != float(weights[new]), float)
+        self.community_id_by_slot = remap(self.community_id_by_slot, lambda new, v: v is not None, int)
+        self.overridden_by_slot = remap(self.overridden_by_slot, lambda new, v: bool(v), lambda v: True)
+        self.keys = new_keys
+        self.src = new_src
+        self.dst = new_dst
+        self.weight = new_weight
+        self.valid_from = new_valid_from
+        self.valid_to = new_valid_to
+        self.row_id = new_row_id
+        self.flags = new_flags
+        self.slot_by_key = slot_by_key
+        self.node_slots = node_slots
+        self.src_slots = src_slots
+        self.inactive_slots = 0
+
+    def _compact_by_records(self) -> None:
         new_store = OverlayEdgeStore(
             edge_type=self.edge_type,
             directed=self.directed,
