@@ -200,6 +200,19 @@ def _active_in_year(valid_from: int, valid_to: int, year: int | None) -> bool:
 _COLD_COLUMN_ORDER = ("keys", "edge_type", "src", "dst", "weight", "valid_from", "valid_to", "row_id", "sign")
 
 
+
+def _choice_indices(rng: np.random.RandomState, n: int, size: int) -> np.ndarray:
+    """rng.choice(n, size=size, replace=size > n): the same indices and generator state.
+
+    Without replacement numpy's legacy choice shuffles all of arange(n); for the cold edge
+    store (1.4e9 rows at SF10) legacy_rng computes the same result without the full shuffle.
+    """
+    if size > n:
+        return rng.choice(n, size=size, replace=True)
+    from legacy_rng import legacy_choice_without_replacement
+
+    return legacy_choice_without_replacement(rng, n, size)
+
 class _SpillColumn:
     """Append-only column file standing in for an array.array (frombytes, len, typecode)."""
 
@@ -2778,7 +2791,7 @@ class GraphRuntime:
                 max_attempts = max(64, target * 20)
                 while len(rows) < sample_size and target > 0 and attempts < max_attempts:
                     batch_size = min(max(8, target * 4), len(store.keys))
-                    indices = rng.choice(len(store.keys), size=batch_size, replace=batch_size > len(store.keys))
+                    indices = _choice_indices(rng, len(store.keys), batch_size)
                     for idx in np.atleast_1d(indices).tolist():
                         idx = int(idx)
                         key = int(store.keys[idx])
@@ -2805,7 +2818,7 @@ class GraphRuntime:
             max_attempts = max(64, target * 40)
             while len(rows) < sample_size and target > 0 and attempts < max_attempts:
                 batch_size = min(max(16, target * 6), len(store.keys))
-                indices = rng.choice(len(store.keys), size=batch_size, replace=batch_size > len(store.keys))
+                indices = _choice_indices(rng, len(store.keys), batch_size)
                 for idx in np.atleast_1d(indices).tolist():
                     idx = int(idx)
                     if int(store.edge_type[idx]) != code:
