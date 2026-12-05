@@ -5,7 +5,7 @@ from pathlib import Path
 
 import duckdb
 
-from imdb_job_contract import JOB_CORE_TABLES
+from imdb_job_contract import JOB_CORE_TABLES, JOB_TABLE_TYPES
 
 
 def build_duckdb(imdb_schema_dir: Path, out_path: Path, *, overwrite: bool = False, core_only: bool = False) -> Path:
@@ -36,6 +36,13 @@ def build_duckdb(imdb_schema_dir: Path, out_path: Path, *, overwrite: bool = Fal
         for csv_path in csv_files:
             table_name = csv_path.stem
             csv_literal = str(csv_path).replace("'", "''")
+            # Columns that are TEXT in the IMDb/Postgres schema stay text. Type inference alone
+            # makes movie_info_idx.info DOUBLE (every value is numeric), and then
+            # info < '8.7' compares numbers in DuckDB but strings in Postgres ('10.0' < '8.7').
+            text_cols = [col for col, typ in JOB_TABLE_TYPES.get(table_name, {}).items() if typ == "TEXT"]
+            types_arg = ""
+            if text_cols:
+                types_arg = ",\n                    types={" + ", ".join(f"'{col}': 'VARCHAR'" for col in text_cols) + "}"
             con.execute(f'DROP TABLE IF EXISTS "{table_name}"')
             con.execute(
                 f'''
@@ -46,7 +53,7 @@ def build_duckdb(imdb_schema_dir: Path, out_path: Path, *, overwrite: bool = Fal
                     header=true,
                     sample_size=-1,
                     all_varchar=false,
-                    ignore_errors=false
+                    ignore_errors=false{types_arg}
                 )
                 '''
             )
