@@ -29,12 +29,15 @@ Writes <out>/<workload>/<query>.sql and <out>/<workload>_joint_audit.csv.
 from __future__ import annotations
 
 import argparse
+import atexit
 import csv
 import glob
 import math
 import re
+import shutil
 import subprocess
 import sys
+import tempfile
 import threading
 from pathlib import Path
 from typing import Any
@@ -49,6 +52,19 @@ from run_job_queries_duckdb import _normalize_sql_for_duckdb  # noqa: E402
 from select_literals import _percentile_ranks  # noqa: E402
 
 ENGINES = ("pg", "duckdb")
+
+
+def private_temp_dir() -> str:
+    """A DuckDB temp_directory for one connection.
+
+    By default every process that opens the same database file spills to
+    <file>.tmp/ under the same file names; processes running side by side
+    then share and overwrite each other's spill blocks (read errors, wrong
+    counts, hangs: at SF10 a 11 s count hung for hours).
+    """
+    path = tempfile.mkdtemp(prefix="duckdb_spill_")
+    atexit.register(shutil.rmtree, path, ignore_errors=True)
+    return path
 
 
 def strip_to_exists(sql: str) -> str:
@@ -132,7 +148,7 @@ def main() -> None:
 
     # 2. has-row probes on every dataset (cheap; drops candidates before Postgres work)
     for name, duck, _ in datasets:
-        con = duckdb.connect(duck, read_only=True)
+        con = duckdb.connect(duck, read_only=True, config={"temp_directory": private_temp_dir()})
         if args.duckdb_threads > 0:
             con.execute(f"SET threads TO {args.duckdb_threads}")
         if args.duckdb_memory_limit:

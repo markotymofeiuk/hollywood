@@ -33,10 +33,13 @@ Writes <out-dir>/<workload>/<query>.sql and <out-dir>/<workload>_selection_audit
 from __future__ import annotations
 
 import argparse
+import atexit
 import csv
 import json
 import math
+import shutil
 import subprocess
+import tempfile
 import threading
 import sys
 from pathlib import Path
@@ -54,6 +57,19 @@ DUCKDB_WRAPPERS = {
     "UNGROUPED_AGGREGATE", "SIMPLE_AGGREGATE", "HASH_GROUP_BY", "PERFECT_HASH_GROUP_BY",
     "PROJECTION", "ORDER_BY", "TOP_N", "LIMIT", "STREAMING_LIMIT",
 }
+
+
+def private_temp_dir() -> str:
+    """A DuckDB temp_directory for one connection.
+
+    By default every process that opens the same database file spills to
+    <file>.tmp/ under the same file names; processes running side by side
+    then share and overwrite each other's spill blocks (read errors, wrong
+    counts, hangs: at SF10 a 11 s count hung for hours).
+    """
+    path = tempfile.mkdtemp(prefix="duckdb_spill_")
+    atexit.register(shutil.rmtree, path, ignore_errors=True)
+    return path
 
 
 def pg_explain(container: str, db: str, user: str, sql: str, timeout_sec: int, *, analyze: bool = True) -> tuple[float | None, float]:
@@ -171,7 +187,7 @@ def main() -> None:
         rows = []
     else:
         rows = list(csv.DictReader(open(args.candidates, encoding="utf-8")))
-    con = duckdb.connect(args.duckdb, read_only=True) if rows else None
+    con = duckdb.connect(args.duckdb, read_only=True, config={"temp_directory": private_temp_dir()}) if rows else None
     if con is not None and args.duckdb_threads > 0:
         con.execute(f"SET threads TO {args.duckdb_threads}")
     if con is not None and args.duckdb_memory_limit:

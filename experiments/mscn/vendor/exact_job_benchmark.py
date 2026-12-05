@@ -1,6 +1,7 @@
 from __future__ import annotations
 
 import argparse
+import atexit
 import difflib
 import hashlib
 import itertools
@@ -9,6 +10,7 @@ import math
 import re
 import shutil
 import subprocess
+import tempfile
 import time
 from dataclasses import dataclass
 from pathlib import Path
@@ -614,6 +616,19 @@ def unique_preserve_order(items: list[tuple[str, ...]]) -> list[tuple[str, ...]]
 
 def safe_json_sql(value: str) -> str:
     return sql_quote(value)
+
+
+def private_temp_dir() -> str:
+    """A DuckDB temp_directory for one connection.
+
+    By default every process that opens the same database file spills to
+    <file>.tmp/ under the same file names; processes running side by side
+    then share and overwrite each other's spill blocks (read errors, wrong
+    counts, hangs: at SF10 a 11 s count hung for hours).
+    """
+    path = tempfile.mkdtemp(prefix="duckdb_spill_")
+    atexit.register(shutil.rmtree, path, ignore_errors=True)
+    return path
 
 
 def with_statement_timeout(sql: str, timeout_ms: int = DEFAULT_MINING_TIMEOUT_MS) -> str:
@@ -2174,7 +2189,7 @@ def run_benchmark(args: argparse.Namespace) -> dict[str, Any]:
         import duckdb
 
         global DUCKDB_AGREE
-        DUCKDB_AGREE = duckdb.connect(str(Path(args.duckdb_agree).resolve()), read_only=True)
+        DUCKDB_AGREE = duckdb.connect(str(Path(args.duckdb_agree).resolve()), read_only=True, config={"temp_directory": private_temp_dir()})
         # Many miners run side by side; by default each DuckDB connection takes every
         # core and up to 80% of RAM. Counts do not depend on these settings.
         if int(args.duckdb_threads) > 0:
@@ -2185,7 +2200,7 @@ def run_benchmark(args: argparse.Namespace) -> dict[str, Any]:
         import duckdb
 
         global JOINT_DUCKDB, JOINT_LABEL
-        JOINT_DUCKDB = duckdb.connect(str(Path(args.joint_duckdb).resolve()), read_only=True)
+        JOINT_DUCKDB = duckdb.connect(str(Path(args.joint_duckdb).resolve()), read_only=True, config={"temp_directory": private_temp_dir()})
         JOINT_LABEL = str(args.joint_label or Path(args.joint_duckdb).resolve().parent.parent.name)
         if int(args.duckdb_threads) > 0:
             JOINT_DUCKDB.execute(f"SET threads TO {int(args.duckdb_threads)}")
