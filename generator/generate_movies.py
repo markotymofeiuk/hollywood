@@ -3083,7 +3083,12 @@ def main(base_dir: str = None, n_movies: int = None,
     # V17: Post-generation LLM critic -- samples riskiest movies, proposes
     # bounded safe repairs (plot summaries, taglines, keywords, alt titles).
     critic_report = {"status": "disabled", "applied": 0, "sampled_titles": []}
-    if enable_llm_critic:
+    # DATA_SYS_STEP100_SKIP_CRITIC=1: skip the critic call, e.g. when finishing a step 100
+    # whose critic already ran and applied nothing (a second LLM call could differ).
+    skip_critic = str(os.getenv("DATA_SYS_STEP100_SKIP_CRITIC", "") or "").strip().lower() in {"1", "true", "yes", "on"}
+    if enable_llm_critic and skip_critic:
+        print("  Post-generation critic: skipped (DATA_SYS_STEP100_SKIP_CRITIC=1)", flush=True)
+    if enable_llm_critic and not skip_critic:
         _log_movie_progress(base_dir, {"event": "critic_start", "timestamp": time.time()})
         try:
             with _speed_scope(speed_audit, "main.post_generation_critic", category="main"):
@@ -3185,6 +3190,12 @@ def main(base_dir: str = None, n_movies: int = None,
         # Save complete temporal edge graph (all versions, including expired SCD2 rows).
         # This is the definitive output for temporal graph analysis.
         graph = getattr(world, "graph", None)
+        # DATA_SYS_STEP100_SKIP_EDGE_EXPORTS=1: no edges_temporal.arrow, edges_final.arrow or
+        # graph/edge_graph.csv (and no final graph flush). The JOB export does not read them;
+        # at SF10 they are ~1.5e9 rows written row by row (~17 h, ~300 GB).
+        if str(os.getenv("DATA_SYS_STEP100_SKIP_EDGE_EXPORTS", "") or "").strip().lower() in {"1", "true", "yes", "on"}:
+            print("Skipped edge exports (DATA_SYS_STEP100_SKIP_EDGE_EXPORTS=1)", flush=True)
+            graph = None
         if graph is not None:
             movie_year_values = result.get("movie", pd.DataFrame()).get("year", pd.Series(dtype=float))
             movie_years = pd.to_numeric(movie_year_values, errors="coerce")
