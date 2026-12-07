@@ -40,3 +40,7 @@ Thumbs.db
 .idea/
 .vscode/
 generator/_native/
+
+# Build and test byproducts
+*.egg-info/
+fake_llm_unhandled/
