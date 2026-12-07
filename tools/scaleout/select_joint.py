@@ -24,6 +24,10 @@ that is valid on every dataset and stresses both engines on all of them.
    slots, then pool order. With one dataset this is select_literals'
    rank-sum rule.
 
+--reuse <name>=<dir> takes <dir>/<workload>_selection_audit.csv as dataset <name>'s step-3
+measurements (an earlier select_literals run over the same pool, e.g. one split into parts and
+merged) instead of measuring again; every reused row's SQL must equal the pooled candidate's.
+
 Writes <out>/<workload>/<query>.sql and <out>/<workload>_joint_audit.csv.
 """
 from __future__ import annotations
@@ -126,6 +130,7 @@ def main() -> None:
     ap.add_argument("--duckdb-threads", type=int, default=0)
     ap.add_argument("--duckdb-memory-limit", default="")
     ap.add_argument("--python", default=sys.executable)
+    ap.add_argument("--reuse", action="append", default=[], help="name=<dir>: earlier measurements for dataset name.")
     args = ap.parse_args()
 
     datasets: list[tuple[str, str, str]] = []
@@ -133,6 +138,7 @@ def main() -> None:
         name, rest = spec.split("=", 1)
         duck, db = rest.rsplit(",", 1)
         datasets.append((name, duck, db))
+    reuse = dict(spec.split("=", 1) for spec in args.reuse)
     out = Path(args.out_dir)
     wl, qid = args.workload, args.query_id
     (out / wl).mkdir(parents=True, exist_ok=True)
@@ -181,6 +187,20 @@ def main() -> None:
         if not live:
             break
         ds_out = out / name
+        if name in reuse:
+            audit = Path(reuse[name]) / f"{wl}_selection_audit.csv"
+            measured[name] = {int(r["rank"]): r for r in csv.DictReader(open(audit, encoding="utf-8")) if r["query_id"] == qid}
+            for rec in live:
+                r = measured[name].get(int(rec["rank"]))
+                if r is not None and " ".join(Path(r["sql_path"]).read_text(encoding="utf-8").split()) != " ".join(rec["sql"].split()):
+                    raise SystemExit(f"{wl}/{qid}: reused {name} measurement for rank {rec['rank']} is for other SQL")
+            for rec in live:
+                r = measured[name].get(int(rec["rank"]))
+                if r is None or r["status"] != "ok":
+                    rec["status"] = f"{r['status'] if r else 'unmeasured'}_on_{name}"
+            live = [rec for rec in live if rec["status"] == "ok"]
+            print(f"{wl}/{qid}: {name} measurements reused from {audit}", flush=True)
+            continue
         cmd = [args.python, str(ROOT / "tools/scaleout/select_literals.py"), "--candidates", str(cand_csv),
                "--workload", wl, "--duckdb", duck, "--pg-db", db, "--pg-container", args.pg_container,
                "--out-dir", str(ds_out), "--timeout-sec", str(args.timeout_sec), "--pg-timeout-fallback",
